@@ -4,7 +4,6 @@ import utils.general_utils as utils
 
 def gsplat_densification(iteration, scene, gaussians, batched_screenspace_pkg):
     args = utils.get_args()
-    timers = utils.get_timers()
     log_file = utils.get_log_file()
     if getattr(args, "pure_ssd_offload", False):
         return
@@ -12,7 +11,6 @@ def gsplat_densification(iteration, scene, gaussians, batched_screenspace_pkg):
     # Densification
     if not args.disable_auto_densification and iteration <= args.densify_until_iter:
         # Keep track of max radii in image-space for pruning
-        timers.start("densification")
 
         if iteration > args.densify_from_iter and utils.check_update_at_this_iter(
             iteration, args.bsz, args.densification_interval, 0
@@ -25,7 +23,6 @@ def gsplat_densification(iteration, scene, gaussians, batched_screenspace_pkg):
                 set_to_none=True
             )  # free old tensors' grads before densification
 
-            timers.start("densify_and_prune")
             size_threshold = 20 if iteration > args.opacity_reset_interval else None
             gaussians.densify_and_prune(
                 args.densify_grad_threshold,
@@ -33,7 +30,6 @@ def gsplat_densification(iteration, scene, gaussians, batched_screenspace_pkg):
                 scene.cameras_extent,
                 size_threshold,
             )
-            timers.stop("densify_and_prune")
 
             utils.check_memory_usage(
                 log_file, args, iteration, gaussians, before_densification_stop=True
@@ -44,11 +40,8 @@ def gsplat_densification(iteration, scene, gaussians, batched_screenspace_pkg):
         if utils.check_update_at_this_iter(
             iteration, args.bsz, args.opacity_reset_interval, 0
         ):
-            timers.start("reset_opacity")
             gaussians.reset_opacity()
-            timers.stop("reset_opacity")
 
-        timers.stop("densification")
     else:
         if iteration > args.densify_from_iter and utils.check_update_at_this_iter(
             iteration, args.bsz, args.densification_interval, 0
@@ -69,7 +62,6 @@ def update_densification_stats_offload_accum_grads(
 ):
     iteration = utils.get_cur_iter()
     args = utils.get_args()
-    timers = utils.get_timers()
     log_file = utils.get_log_file()
     if getattr(args, "pure_ssd_offload", False):
         return
@@ -84,9 +76,7 @@ def update_densification_stats_offload_accum_grads(
     # Densification
     if not args.disable_auto_densification and iteration <= args.densify_until_iter:
         # Keep track of max radii in image-space for pruning
-        # timers.start("densification")
 
-        # timers.start("densification_update_stats")
         gaussians.gsplat_add_densification_stats_exact_filter(
             means2d_grad,
             radii,
@@ -94,9 +84,7 @@ def update_densification_stats_offload_accum_grads(
             image_width,
             image_height,
         )
-        # timers.stop("densification_update_stats")
 
-        # timers.stop("densification")
     else:
         if iteration > args.densify_from_iter and utils.check_update_at_this_iter(
             iteration, args.bsz, args.densification_interval, 0
@@ -117,7 +105,6 @@ def update_densification_stats_baseline_accum_grads(
 ):
     iteration = utils.get_cur_iter()
     args = utils.get_args()
-    timers = utils.get_timers()
     log_file = utils.get_log_file()
     if getattr(args, "pure_ssd_offload", False):
         return
@@ -125,9 +112,7 @@ def update_densification_stats_baseline_accum_grads(
     # Densification
     if not args.disable_auto_densification and iteration <= args.densify_until_iter:
         # Keep track of max radii in image-space for pruning
-        # timers.start("densification")
 
-        # timers.start("densification_update_stats")
         radii = radii.squeeze(0)
         visibility_filter = radii > 0
 
@@ -141,9 +126,7 @@ def update_densification_stats_baseline_accum_grads(
             image_width,
             image_height,
         )
-        # timers.stop("densification_update_stats")
 
-        # timers.stop("densification")
     else:
         if iteration > args.densify_from_iter and utils.check_update_at_this_iter(
             iteration, args.bsz, args.densification_interval, 0

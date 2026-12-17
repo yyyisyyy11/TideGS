@@ -19,6 +19,7 @@ window is long enough to hide that work.
 """
 
 import torch
+from utils.tide_trace import tide_range
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Tuple
@@ -400,6 +401,7 @@ class DoubleBufferGPUWorkingSet:
             dtype=torch.bool,
             device=self.device,
         )
+        self._dirty_origin_iterations: Dict[int, int] = {}
         
         # Lock for thread safety
         self.lock = threading.Lock()
@@ -491,7 +493,12 @@ class DoubleBufferGPUWorkingSet:
             )
         return _global_ids_to_local(global_ids, buf._block_starts, self.block_size)
 
-    def mark_dirty_blocks(self, block_ids: List[int]) -> int:
+    def mark_dirty_blocks(
+        self,
+        block_ids: List[int],
+        *,
+        iteration: Optional[int] = None,
+    ) -> int:
         block_ids = sorted(
             set(
                 int(block_id)
@@ -504,8 +511,28 @@ class DoubleBufferGPUWorkingSet:
         ids = torch.tensor(block_ids, dtype=torch.long, device=self.device)
         with self.lock:
             self._dirty_bitmap.index_fill_(0, ids, True)
+            if iteration is not None:
+                for block_id in block_ids:
+                    self._dirty_origin_iterations[block_id] = int(iteration)
             self.stats['dirty_blocks_marked'] += len(block_ids)
         return len(block_ids)
+
+    def latest_dirty_iteration(self, block_ids: List[int]) -> Optional[int]:
+        with self.lock:
+            origins = {
+                self._dirty_origin_iterations[block_id]
+                for block_id in block_ids
+                if block_id in self._dirty_origin_iterations
+            }
+        return next(iter(origins)) if len(origins) == 1 else None
+
+    def origins_for_blocks(self, block_ids: List[int]) -> Dict[int, int]:
+        with self.lock:
+            return {
+                block_id: self._dirty_origin_iterations[block_id]
+                for block_id in block_ids
+                if block_id in self._dirty_origin_iterations
+            }
 
     def dirty_blocks_for_eviction(self, evicted_block_ids: List[int]) -> List[int]:
         evicted = sorted(
@@ -540,6 +567,8 @@ class DoubleBufferGPUWorkingSet:
         ids = torch.tensor(block_ids, dtype=torch.long, device=self.device)
         with self.lock:
             self._dirty_bitmap.index_fill_(0, ids, False)
+            for block_id in block_ids:
+                self._dirty_origin_iterations.pop(block_id, None)
             self.stats['dirty_blocks_written_back'] += len(block_ids)
 
     def submit_resident_plan(
@@ -753,7 +782,8 @@ class DoubleBufferGPUWorkingSet:
         self._next_host_staging_slot = (slot_idx + 1) % len(self._host_staging_slots)
         previous_copy = self._host_staging_events[slot_idx]
         if previous_copy is not None:
-            previous_copy.synchronize()
+            with tide_range("tide.wait.h2d_staging"):
+                previous_copy.synchronize()
 
         staging = self._host_staging_slots[slot_idx]
         gpu_staging = self._gpu_staging_slots[slot_idx]
@@ -1131,7 +1161,7 @@ class DoubleBufferGPUWorkingSet:
                     self._prefetch_finalized = True
                 return
 
-            with torch.cuda.nvtx.range("Tide N+1: block read and pack"):
+            with tide_range("tide.gpu.materialize"):
                 self._materialize_from_block_reader(
                     target=target_buffer,
                     source=source_buffer,
@@ -1729,6 +1759,7 @@ class DoubleBufferGPUWorkingSet:
         self._target_layout_ready.clear()
         self.resident_refresh_complete_event = None
         self._dirty_bitmap.zero_()
+        self._dirty_origin_iterations.clear()
         self.stats['host_staging_bytes'] = 0
         self.stats['host_staging_pinned'] = False
         if torch.cuda.is_available():

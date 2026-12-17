@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,7 @@ from typing import Dict, List, Optional
 
 import numpy as np
 import torch
+from utils import scaling_diag as diag
 from sklearn.cluster import KMeans
 
 from .async_pipeline import AsyncPipeline, TSPScheduler
@@ -28,6 +30,7 @@ from .log_storage_manager import LogStorageManager
 from .schedule_utils import get_current_and_next_camera_batches
 from .streaming_ply_init import read_binary_ply_header, streaming_ply_to_ssd_base
 from .tiered_cache_manager import TieredCacheManager
+from utils.tide_trace import tide_range
 
 
 def _link_resume_base_file(source_base_file: Path, active_storage_dir: Path) -> Path:
@@ -46,10 +49,14 @@ class _CacheCommitJob:
         payload,
         block_ids: List[int],
         bounds_managed_externally: bool = False,
+        on_complete=None,
+        on_error=None,
     ):
         self.payload = payload
         self.block_ids = tuple(sorted(set(int(block_id) for block_id in block_ids)))
         self.bounds_managed_externally = bool(bounds_managed_externally)
+        self.on_complete = on_complete
+        self.on_error = on_error
         self.done = threading.Event()
         self.result = 0
         self.error = None
@@ -94,18 +101,32 @@ class TideStorageAdapter:
         skip_camera_clustering: bool = False,
         use_6plane: bool = True,
         execution_mode: str = "paper",
-        max_patch_files: int = 16,
+        max_patch_files: int = 32,
         max_patch_gb: float = 64.0,
-        min_free_gb: float = 64.0,
+        compaction_batch_files: int = 4,
+        idle_compaction_seconds: float = 0.0,
+        block_cull_backend: str = "cpu",
+        block_cull_camera_chunk: int = 8,
+        storage_mode: str = "inplace",
+        state_codec: str = "auto",
+        state_qtile_size: int = 512,
     ):
         self.gaussians = gaussians
         self.cameras = cameras
         self.skip_camera_clustering = skip_camera_clustering
         self.use_6plane = use_6plane
         self.execution_mode = str(execution_mode).lower()
+        self.block_cull_backend = str(block_cull_backend).lower()
+        self.block_cull_camera_chunk = max(1, int(block_cull_camera_chunk))
+        self.gpu_culler = None
+        self._batch_cull_metrics = None
+        self.storage_mode = str(storage_mode).lower()
+        self.state_codec = state_codec
+        self.state_qtile_size = int(state_qtile_size)
         self.max_patch_files = int(max_patch_files)
         self.max_patch_gb = float(max_patch_gb)
-        self.min_free_gb = float(min_free_gb)
+        self.compaction_batch_files = int(compaction_batch_files)
+        self.idle_compaction_seconds = float(idle_compaction_seconds)
         self.paper_debug_logging = bool(
             getattr(getattr(self.gaussians, "args", None), "paper_debug_logging", False)
         )
@@ -137,6 +158,8 @@ class TideStorageAdapter:
             "background_cache_commit_jobs": 0,
             "background_cache_commit_blocks": 0,
             "background_cache_commit_waits": 0,
+            "background_gpu_d2h_time_ms": 0.0,
+            "background_cache_commit_time_ms": 0.0,
             "background_bounds_jobs": 0,
             "background_bounds_blocks": 0,
             "background_bounds_waits": 0,
@@ -160,6 +183,8 @@ class TideStorageAdapter:
         self._bounds_change_log = OrderedDict()
         self._bounds_change_history_limit = 64
         self.streaming_init_manifest = None
+        self.block_owner = None
+        self.owner_rank = None
 
         resume_manifest = getattr(gaussians, "_pure_ssd_resume_manifest", None)
         use_pure_ssd_resume = bool(getattr(gaussians, "_pure_ssd_resume_pending", False))
@@ -207,6 +232,34 @@ class TideStorageAdapter:
         self._initialize_pipeline()
         print("[TideStorageAdapter] Initialization complete")
 
+    def configure_block_ownership(self, block_owner, owner_rank: int) -> None:
+        owner = np.asarray(block_owner, dtype=np.int32)
+        if owner.shape != (int(self.num_blocks),):
+            raise ValueError(
+                f"Expected block_owner shape {(int(self.num_blocks),)}, got {owner.shape}"
+            )
+        owner_rank = int(owner_rank)
+        if owner_rank < 0:
+            raise ValueError(f"Invalid owner_rank={owner_rank}")
+        self.block_owner = owner
+        self.owner_rank = owner_rank
+
+    def _validate_owned_block_ids(self, block_ids, operation: str) -> None:
+        if self.block_owner is None:
+            return
+        invalid = [
+            int(block_id)
+            for block_id in block_ids
+            if int(block_id) < 0
+            or int(block_id) >= len(self.block_owner)
+            or int(self.block_owner[int(block_id)]) != self.owner_rank
+        ]
+        if invalid:
+            raise RuntimeError(
+                f"Rank {self.owner_rank} attempted {operation} for non-owner blocks "
+                f"{invalid[:8]}"
+            )
+
     def _log(self, message: str) -> None:
         if bool(getattr(self, "paper_debug_logging", False)):
             print(message)
@@ -222,6 +275,27 @@ class TideStorageAdapter:
         )
         self._cache_commit_thread.start()
 
+    def _record_partitioned_io_events(
+        self,
+        *,
+        operation: str,
+        tier: str,
+        block_tensors: Dict[int, torch.Tensor],
+        service_ms: float,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+    ) -> None:
+        recorder = getattr(self.cache, "record_partitioned_io_events", None)
+        if callable(recorder):
+            recorder(
+                operation=operation,
+                tier=tier,
+                block_tensors=block_tensors,
+                service_ms=service_ms,
+                block_origin_iterations=block_origin_iterations,
+                origin_iteration=origin_iteration,
+            )
+
     def _cache_commit_worker(self) -> None:
         while True:
             job = self._cache_commit_queue.get()
@@ -230,13 +304,73 @@ class TideStorageAdapter:
                 return
             try:
                 updated_blocks = job.payload.wait()
+                gpu_elapsed = getattr(job.payload, "gpu_elapsed_ms", None)
+                gpu_elapsed_ms = 0.0
+                if callable(gpu_elapsed):
+                    gpu_elapsed_ms = float(gpu_elapsed())
+                    self.execution_metrics["background_gpu_d2h_time_ms"] = float(
+                        self.execution_metrics.get("background_gpu_d2h_time_ms", 0.0)
+                    ) + gpu_elapsed_ms
+                commit_start = time.perf_counter()
+                block_versions = getattr(job.payload, "block_versions", None)
+                origin_iteration = getattr(job.payload, "origin_iteration", None)
+                block_origin_iterations = getattr(
+                    job.payload,
+                    "block_origin_iterations",
+                    None,
+                )
+                record_io_event = getattr(self.cache, "record_io_event", None)
+                if callable(record_io_event):
+                    self._record_partitioned_io_events(
+                        operation="gpu_d2h",
+                        tier="gpu_to_cpu",
+                        block_tensors=updated_blocks,
+                        block_origin_iterations=block_origin_iterations,
+                        origin_iteration=origin_iteration,
+                        service_ms=gpu_elapsed_ms,
+                    )
+                sync_kwargs = {
+                    "refresh_bounds": not job.bounds_managed_externally,
+                }
+                if block_versions:
+                    sync_kwargs["block_versions"] = block_versions
+                if origin_iteration is not None:
+                    sync_kwargs["origin_iteration"] = int(origin_iteration)
+                if block_origin_iterations:
+                    sync_kwargs["block_origin_iterations"] = (
+                        block_origin_iterations
+                    )
                 job.result = self.sync_cache_from_cpu_views(
                     updated_blocks,
-                    refresh_bounds=not job.bounds_managed_externally,
+                    **sync_kwargs,
                 )
+                if callable(job.on_complete):
+                    job.on_complete(job.block_ids, block_versions or {})
+                commit_elapsed_ms = (time.perf_counter() - commit_start) * 1000.0
+                self.execution_metrics["background_cache_commit_time_ms"] = float(
+                    self.execution_metrics.get(
+                        "background_cache_commit_time_ms", 0.0
+                    )
+                ) + commit_elapsed_ms
+                if callable(record_io_event):
+                    self._record_partitioned_io_events(
+                        operation="cpu_cache_commit",
+                        tier="cpu_cache",
+                        block_tensors=updated_blocks,
+                        block_origin_iterations=block_origin_iterations,
+                        origin_iteration=origin_iteration,
+                        service_ms=commit_elapsed_ms,
+                    )
             except Exception as exc:
                 job.error = exc
                 self._cache_commit_error = exc
+                if callable(job.on_error):
+                    try:
+                        job.on_error(
+                            getattr(job.payload, "block_versions", {}) or {}
+                        )
+                    except Exception:
+                        pass
             finally:
                 release = getattr(job.payload, "release", None)
                 if callable(release):
@@ -263,9 +397,9 @@ class TideStorageAdapter:
                 self._bounds_refresh_queue.task_done()
                 return
             try:
-                with torch.cuda.nvtx.range("Tide bounds: wait D2H"):
+                with tide_range("tide.wait.bounds_refresh"):
                     block_ids, bounds = job.payload.wait()
-                with torch.cuda.nvtx.range("Tide bounds: publish generation"):
+                with tide_range("tide.cpu.bounds.publish"):
                     job.result = self.update_block_bounds(block_ids, bounds)
             except Exception as exc:
                 job.error = exc
@@ -297,8 +431,11 @@ class TideStorageAdapter:
         payload,
         *,
         bounds_managed_externally: bool = False,
+        on_complete=None,
+        on_error=None,
     ) -> int:
         block_ids = list(getattr(payload, "block_ids", []))
+        self._validate_owned_block_ids(block_ids, "cache writeback")
         if not block_ids:
             release = getattr(payload, "release", None)
             if callable(release):
@@ -309,13 +446,16 @@ class TideStorageAdapter:
             payload,
             block_ids,
             bounds_managed_externally=bounds_managed_externally,
+            on_complete=on_complete,
+            on_error=on_error,
         )
         with self._cache_commit_lock:
             for block_id in job.block_ids:
                 self._pending_cache_commits[block_id] = job
         self.execution_metrics["background_cache_commit_jobs"] += 1
         self.execution_metrics["background_cache_commit_blocks"] += len(job.block_ids)
-        self._cache_commit_queue.put(job)
+        with tide_range("tide.io.ssd.write.submit"):
+            self._cache_commit_queue.put(job)
         return len(job.block_ids)
 
     def bind_resident_writeback(self, resident_state, working_set) -> None:
@@ -326,30 +466,92 @@ class TideStorageAdapter:
         resident_state = self._resident_state
         working_set = self._resident_working_set
         if resident_state is None or working_set is None:
+            self.drain_cache_writebacks()
             return 0
 
         dirty_blocks = resident_state.dirty_blocks()
         if not dirty_blocks:
+            self.drain_cache_writebacks()
             return 0
-        payload = working_set.stage_updated_blocks(dirty_blocks)
+        versions_for_blocks = getattr(resident_state, "versions_for_blocks", None)
+        block_versions = (
+            versions_for_blocks(dirty_blocks)
+            if callable(versions_for_blocks)
+            else None
+        )
+        latest_dirty_iteration = getattr(
+            resident_state,
+            "latest_dirty_iteration",
+            None,
+        )
+        origins_for_blocks = getattr(
+            resident_state,
+            "origins_for_blocks",
+            None,
+        )
+        block_origin_iterations = (
+            origins_for_blocks(dirty_blocks)
+            if callable(origins_for_blocks)
+            else None
+        )
+        origin_iteration = (
+            latest_dirty_iteration(dirty_blocks)
+            if callable(latest_dirty_iteration)
+            else None
+        )
+        stage_kwargs = {}
+        if block_versions:
+            stage_kwargs["block_versions"] = block_versions
+        if block_origin_iterations:
+            stage_kwargs["block_origin_iterations"] = block_origin_iterations
+        if origin_iteration is not None:
+            stage_kwargs["origin_iteration"] = origin_iteration
+        payload = working_set.stage_updated_blocks(dirty_blocks, **stage_kwargs)
         if payload is None or set(payload.block_ids) != set(dirty_blocks):
             staged_ids = [] if payload is None else payload.block_ids
             raise RuntimeError(
                 "Cannot flush all GPU-dirty resident blocks: "
                 f"dirty={dirty_blocks[:8]} staged={staged_ids[:8]}"
             )
-        staged = self.submit_cache_writeback(payload)
+        begin_writeback = getattr(resident_state, "begin_writeback", None)
+        cancel_writeback = getattr(resident_state, "cancel_writeback", None)
+        complete_writeback = getattr(resident_state, "complete_writeback", None)
+        pending_versions = (
+            begin_writeback(dirty_blocks)
+            if callable(begin_writeback)
+            else {}
+        )
+        try:
+            staged = self.submit_cache_writeback(
+                payload,
+                on_complete=(
+                    complete_writeback
+                    if callable(complete_writeback)
+                    else None
+                ),
+                on_error=(
+                    cancel_writeback
+                    if callable(cancel_writeback)
+                    else None
+                ),
+            )
+        except Exception:
+            if callable(cancel_writeback):
+                cancel_writeback(pending_versions)
+            raise
         if staged != len(dirty_blocks):
             raise RuntimeError(
                 f"GPU-dirty flush staged {staged}/{len(dirty_blocks)} blocks"
             )
-        resident_state.mark_blocks_written_back(dirty_blocks)
         self.drain_cache_writebacks()
+        if not callable(complete_writeback):
+            resident_state.mark_blocks_written_back(dirty_blocks)
         return staged
 
     def wait_for_cache_blocks(self, block_ids: List[int]) -> None:
         if self._cache_commit_error is not None:
             raise RuntimeError("background cache commit worker failed") from self._cache_commit_error
+        self.assert_storage_healthy()
         requested = set(int(block_id) for block_id in block_ids)
         while requested:
             with self._cache_commit_lock:
@@ -362,7 +564,10 @@ class TideStorageAdapter:
                 return
             self.execution_metrics["background_cache_commit_waits"] += 1
             for job in jobs:
-                job.wait()
+                with tide_range("tide.wait.ssd_writeback"):
+                    t = diag.start()
+                    job.wait()
+                    diag.end("param.previous_commit_wait", t, span=True)
 
     def filter_cache_prefetch_candidates(self, block_ids: List[int]) -> List[int]:
         with self._cache_commit_lock:
@@ -373,12 +578,41 @@ class TideStorageAdapter:
         with self._cache_commit_lock:
             jobs = set(self._pending_cache_commits.values())
         for job in jobs:
-            job.wait_gpu()
+            with tide_range("tide.wait.gpu_writeback"):
+                job.wait_gpu()
+
+    def assert_storage_healthy(self) -> None:
+        check = getattr(self.storage, "assert_healthy", None)
+        if callable(check):
+            check()
 
     def drain_cache_writebacks(self) -> None:
-        self._cache_commit_queue.join()
+        with tide_range("tide.wait.ssd_writeback"):
+            self._cache_commit_queue.join()
         if self._cache_commit_error is not None:
             raise RuntimeError("background cache commit worker failed") from self._cache_commit_error
+
+        self.assert_storage_healthy()
+
+    def drain_storage_writebacks(self) -> None:
+        self.drain_cache_writebacks()
+        flush_queue = getattr(self.cache, "flush_queue", None)
+        if flush_queue is not None:
+            with tide_range("tide.wait.ssd_writeback"):
+                flush_queue.join()
+        self.assert_storage_healthy()
+
+    def flush_dirty_cache_to_storage(self) -> None:
+        self.drain_storage_writebacks()
+        flush_all_dirty = getattr(self.cache, "flush_all_dirty", None)
+        if callable(flush_all_dirty):
+            flush_all_dirty()
+        self.drain_storage_writebacks()
+
+    def wait_for_storage_reads(self) -> None:
+        wait_for_prefetches = getattr(self.cache, "wait_for_prefetches", None)
+        if callable(wait_for_prefetches):
+            wait_for_prefetches()
 
     def _init_from_resume_manifest(
         self,
@@ -490,7 +724,11 @@ class TideStorageAdapter:
             verbose=self.paper_debug_logging,
             max_patch_files=self.max_patch_files,
             max_patch_gb=self.max_patch_gb,
-            min_free_gb=self.min_free_gb,
+            compaction_batch_files=self.compaction_batch_files,
+            idle_compaction_seconds=self.idle_compaction_seconds,
+            mode=self.storage_mode,
+            state_codec=self.state_codec,
+            state_qtile_size=self.state_qtile_size,
         )
         storage_index = None
         if self.streaming_init_manifest:
@@ -639,6 +877,25 @@ class TideStorageAdapter:
             verbose=self.paper_debug_logging,
         )
 
+        if self.block_cull_backend == "gpu":
+            if not torch.cuda.is_available():
+                raise RuntimeError(
+                    "tide_block_cull_backend=gpu requires a CUDA device"
+                )
+            from .gpu_block_culler import GpuBlockCuller
+            self.gpu_culler = GpuBlockCuller(
+                block_bounds=self.block_bounds,
+                block_size=self.block_size,
+                camera_chunk=self.block_cull_camera_chunk,
+                verbose=self.paper_debug_logging,
+            )
+            self._log("[Pipeline] GPU block culler initialized alongside CPU culler")
+        elif self.block_cull_backend != "cpu":
+            raise ValueError(
+                f"Unknown tide_block_cull_backend: {self.block_cull_backend!r}. "
+                "Expected 'cpu' or 'gpu'."
+            )
+
         self.pipeline = AsyncPipeline(
             cache_manager=self.cache,
             frustum_culler=self.culler,
@@ -669,24 +926,16 @@ class TideStorageAdapter:
         )
         return schedule
 
-    def get_visible_blocks(
-        self,
-        camera_idx: int,
-        *,
-        wait_for_refresh: bool = True,
-    ) -> List[int]:
-        if wait_for_refresh:
-            self.wait_for_bounds_refresh()
-        camera_idx = int(camera_idx)
-        with self._bounds_state_lock:
-            cached = self._visibility_cache.get(camera_idx)
-            if cached is not None and cached[0] == self._bounds_generation:
-                return list(cached[1])
+    def _build_camera_matrices(self, camera_idx: int):
+        """Return ``(view_mat, proj_mat)`` as (4,4) float32 numpy arrays.
 
-        cam_info = self.cameras[camera_idx]
-        R = np.array(cam_info.R).reshape(3, 3)
-        T = np.array(cam_info.T).reshape(3, 1)
-        camera_pos = (-R @ T).flatten()
+        Both matrices use the OpenGL convention (YZ-flipped from OpenCV).
+        This is the single source of truth for constructing frustum inputs;
+        both the CPU and GPU culler paths call it.
+        """
+        cam_info = self.cameras[int(camera_idx)]
+        R = np.array(cam_info.R, dtype=np.float32).reshape(3, 3)
+        T = np.array(cam_info.T, dtype=np.float32).reshape(3, 1)
 
         view_mat = np.eye(4, dtype=np.float32)
         view_mat[:3, :3] = R.T
@@ -721,6 +970,29 @@ class TideStorageAdapter:
             dtype=np.float32,
         )
 
+        return view_mat, proj_mat
+
+    def get_visible_blocks(
+        self,
+        camera_idx: int,
+        *,
+        wait_for_refresh: bool = True,
+    ) -> List[int]:
+        if wait_for_refresh:
+            self.wait_for_bounds_refresh()
+        camera_idx = int(camera_idx)
+        with self._bounds_state_lock:
+            cached = self._visibility_cache.get(camera_idx)
+            if cached is not None and cached[0] == self._bounds_generation:
+                return list(cached[1])
+
+        cam_info = self.cameras[camera_idx]
+        R = np.array(cam_info.R, dtype=np.float32).reshape(3, 3)
+        T = np.array(cam_info.T, dtype=np.float32).reshape(3, 1)
+        camera_pos = (-R @ T).flatten()
+
+        view_mat, proj_mat = self._build_camera_matrices(camera_idx)
+
         if self.paper_debug_logging and (
             not hasattr(self, "_coord_check_done") or not self._coord_check_done
         ):
@@ -747,7 +1019,7 @@ class TideStorageAdapter:
             print(f"[COORD_CHECK] Camera pos max  : {cam_positions.max(axis=0)}")
             print(f"[COORD_CHECK] Camera-Block AABB overlap: {overlap}")
             print(f"[COORD_CHECK] Proj[2,2]={proj_mat[2, 2]:.6f} (OpenGL: should be < 0)")
-            print(f"[COORD_CHECK] near={near}, far={far}, scene_radius={self.scene_radius}")
+            print(f"[COORD_CHECK] scene_radius={self.scene_radius}")
 
         with self._bounds_state_lock:
             bounds_generation = self._bounds_generation
@@ -805,7 +1077,7 @@ class TideStorageAdapter:
                     bounds_generation,
                     tuple(visible_blocks),
                 )
-                if len(self._visibility_cache) > 500:
+                while len(self._visibility_cache) > 500:
                     oldest_key = next(iter(self._visibility_cache))
                     del self._visibility_cache[oldest_key]
 
@@ -828,10 +1100,86 @@ class TideStorageAdapter:
             changed.update(generation_blocks)
         return changed
 
-    def get_visible_blocks_batch(self, camera_ids: List[int]):
+    def get_visible_blocks_batch(self, camera_ids: List[int], *, for_plan_process=False):
+        """Return a batch-owned snapshot, independent of later bounds updates."""
         self.wait_for_bounds_refresh()
         with self._bounds_state_lock:
             generation = int(self._bounds_generation)
+
+        gpu_culler = getattr(self, "gpu_culler", None)
+        if gpu_culler is not None:
+            # Distributed preview owns the snapshot until finalize. There is
+            # no second same-generation query for that batch on this path.
+            cache_visibility = not for_plan_process and getattr(self, "block_owner", None) is None
+            cached_blocks = {}
+            missing_camera_ids = []
+            if cache_visibility:
+                with self._bounds_state_lock:
+                    for camera_id in camera_ids:
+                        camera_id = int(camera_id)
+                        cached = self._visibility_cache.get(camera_id)
+                        if cached is not None and cached[0] == generation:
+                            cached_blocks[camera_id] = list(cached[1])
+                        else:
+                            missing_camera_ids.append(camera_id)
+            else:
+                missing_camera_ids = camera_ids
+
+            # --- GPU path: one batched kernel launch for cache misses ---
+            view_mats = []
+            proj_mats = []
+            if missing_camera_ids:
+                for cam_id in missing_camera_ids:
+                    v, p = self._build_camera_matrices(cam_id)
+                    view_mats.append(v)
+                    proj_mats.append(p)
+                per_camera_visible = gpu_culler.cull_batch(
+                    np.stack(view_mats, axis=0),
+                    np.stack(proj_mats, axis=0),
+                    as_arrays=for_plan_process,
+                )
+                fresh_blocks = {
+                    camera_id: visible
+                    for camera_id, visible in zip(missing_camera_ids, per_camera_visible)
+                }
+                if cache_visibility:
+                    with self._bounds_state_lock:
+                        if generation == self._bounds_generation:
+                            for camera_id, visible in fresh_blocks.items():
+                                self._visibility_cache[camera_id] = (generation, tuple(visible))
+                            while len(self._visibility_cache) > 500:
+                                del self._visibility_cache[next(iter(self._visibility_cache))]
+            else:
+                fresh_blocks = {}
+
+            camera_blocks = fresh_blocks if not cached_blocks else {
+                int(camera_id): (
+                    cached_blocks[int(camera_id)]
+                    if int(camera_id) in cached_blocks
+                    else fresh_blocks[int(camera_id)]
+                )
+                for camera_id in camera_ids
+            }
+            timing = (
+                getattr(gpu_culler, "last_cull_timing", {})
+                if missing_camera_ids
+                else {}
+            )
+            total_output = sum(len(visible) for visible in fresh_blocks.values())
+
+            self._batch_cull_metrics = {
+                "block_cull_backend": "gpu",
+                "block_cull_gpu_kernel_ms": float(timing.get("kernel_ms", 0.0)),
+                "block_cull_gpu_d2h_ms": float(timing.get("d2h_ms", 0.0)),
+                "block_cull_cache_hit_cameras": len(cached_blocks),
+                "block_cull_gpu_cameras": len(missing_camera_ids),
+                "block_cull_output_blocks": total_output,
+            }
+
+            return generation, camera_blocks
+
+        # --- CPU path (unchanged) ---
+        with self._bounds_state_lock:
             camera_blocks = {
                 int(camera_id): self.get_visible_blocks(
                     int(camera_id),
@@ -839,6 +1187,14 @@ class TideStorageAdapter:
                 )
                 for camera_id in camera_ids
             }
+        self._batch_cull_metrics = {
+            "block_cull_backend": "cpu",
+            "block_cull_gpu_kernel_ms": 0.0,
+            "block_cull_gpu_d2h_ms": 0.0,
+            "block_cull_cache_hit_cameras": 0,
+            "block_cull_gpu_cameras": 0,
+            "block_cull_output_blocks": 0,
+        }
         return generation, camera_blocks
 
     def prefetch_for_next_iteration(
@@ -867,6 +1223,7 @@ class TideStorageAdapter:
             iteration=iteration,
             needed_blocks=sorted(set(current_blocks)),
             future_blocks=sorted(set(future_blocks)),
+            future_target_iteration=int(iteration) + int(batch_size),
         )
 
     def wait_and_load_blocks(self, iteration: int, timeout: float = 30.0) -> Dict[int, torch.Tensor]:
@@ -934,6 +1291,9 @@ class TideStorageAdapter:
             culler = getattr(self, "culler", None)
             if culler is not None and hasattr(culler, "update_block_bounds"):
                 culler.update_block_bounds(block_ids_np, bounds_np)
+            gpu_culler = getattr(self, "gpu_culler", None)
+            if gpu_culler is not None:
+                gpu_culler.update_block_bounds(block_ids_np, bounds_np)
             self._bounds_generation += 1
             if not hasattr(self, "_bounds_change_log"):
                 self._bounds_change_log = OrderedDict()
@@ -958,14 +1318,24 @@ class TideStorageAdapter:
         updated_blocks_dict: Dict[int, torch.Tensor],
         *,
         refresh_bounds: bool = True,
+        block_versions: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
     ):
         if not updated_blocks_dict:
             return 0
 
+        self._validate_owned_block_ids(updated_blocks_dict.keys(), "cache update")
+
         staged = len(updated_blocks_dict)
         self.execution_metrics["paper_cache_sync_calls"] += 1
         self.execution_metrics["paper_cache_sync_blocks"] += staged
-        staged_valid = self.cache.upsert_dirty_block_batch(updated_blocks_dict)
+        staged_valid = self.cache.upsert_dirty_block_batch(
+            updated_blocks_dict,
+            block_versions=block_versions,
+            origin_iteration=origin_iteration,
+            block_origin_iterations=block_origin_iterations,
+        )
         self.execution_metrics["paper_cache_sync_staged_blocks"] += staged_valid
         if refresh_bounds:
             self.refresh_block_bounds_from_blocks(updated_blocks_dict)
@@ -973,6 +1343,7 @@ class TideStorageAdapter:
 
     def async_sync_updated_blocks(self, updated_blocks_dict: Dict[int, torch.Tensor]):
         if updated_blocks_dict:
+            self._validate_owned_block_ids(updated_blocks_dict.keys(), "async cache update")
             self.cache.upsert_dirty_block_batch(updated_blocks_dict)
             self.refresh_block_bounds_from_blocks(updated_blocks_dict)
 
@@ -984,7 +1355,12 @@ class TideStorageAdapter:
             "storage": self.storage.get_stats(),
         }
 
-    def shutdown(self) -> None:
+    def shutdown(
+        self,
+        *,
+        compact_storage: bool = True,
+        target_patch_files: int = 8,
+    ) -> None:
         self._log("[TideStorageAdapter] Shutting down...")
         self.flush_resident_dirty()
         self.drain_cache_writebacks()
@@ -999,6 +1375,9 @@ class TideStorageAdapter:
             self._bounds_refresh_thread.join(timeout=5.0)
         self.pipeline.shutdown()
         self.cache.shutdown()
-        self.storage.maybe_compact(min_patches=2, force=True)
+        if compact_storage:
+            self.storage.compact_to_patch_count(
+                target_patch_files=target_patch_files,
+            )
         self.storage.close()
         self._log("[TideStorageAdapter] Shutdown complete")

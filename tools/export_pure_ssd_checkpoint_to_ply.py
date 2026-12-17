@@ -125,6 +125,7 @@ def export_checkpoint_to_ply(
             block_size=int(manifest["block_size"]),
             num_blocks=int(manifest["num_blocks"]),
             point_dim=SSD_PARAM_DIM,
+            mode="append",
         )
         storage.load_index_manifest(storage_index)
         with open(output, "wb") as dst:

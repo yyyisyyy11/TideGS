@@ -1,16 +1,54 @@
 import torch
 import math
+import time
 import utils.general_utils as utils
-import clm_kernels
-import fast_tsp
 import os
 import torch.nn as nn
 import gc
 from typing import Optional, List, Dict, Tuple
+from utils.tide_trace import tide_range
 
-from strategies.tide_engine.gpu_resident_optimizer import GPUResidentAdam
+from strategies.tide_engine.gpu_resident_optimizer import (
+    GPUResidentAdam,
+    TrustedSparseLocalIds,
+)
+from strategies.tide_engine.distributed_metrics import (
+    GRAD_METRIC_VALUE_FIELDS,
+    get_distributed_metrics_writer,
+    get_legacy_cuda_metrics_collector,
+)
+from strategies.tide_engine.gradient_sparsity import (
+    build_gradient_sparsity_records,
+    collect_gradient_sparsity,
+)
+from utils.distributed import get_distributed_context
 
 def get_gpu_resident_optimizer(gaussians, batch_size):
+    algorithm = str(
+        getattr(getattr(gaussians, "args", None), "paper_optimizer_algorithm", "adam")
+    ).lower()
+    if algorithm == "adam":
+        optimizer_type = GPUResidentAdam
+    else:
+        raise RuntimeError(f"Unsupported resident optimizer algorithm: {algorithm!r}")
+    update_clip_lr_multiple = float(
+        getattr(getattr(gaussians, "args", None), "tide_adam_update_clip_lr_multiple", 0.0)
+    )
+    if not math.isfinite(update_clip_lr_multiple) or update_clip_lr_multiple < 0.0:
+        raise ValueError("tide_adam_update_clip_lr_multiple must be finite and non-negative")
+    if algorithm != "adam" and update_clip_lr_multiple != 0.0:
+        raise ValueError("tide_adam_update_clip_lr_multiple is supported only for Adam")
+    state_mode = str(
+        getattr(
+            getattr(gaussians, "args", None),
+            "paper_optimizer_state_mode",
+            "resident_blocks",
+        )
+    ).lower()
+    if state_mode in {"resident_cpu_cache", "resident_ssd_cache"} and algorithm != "adam":
+        raise RuntimeError(
+            f"{state_mode} is currently implemented only for the Adam optimizer"
+        )
     desired_block_size = int(
         getattr(
             gaussians,
@@ -19,29 +57,155 @@ def get_gpu_resident_optimizer(gaussians, batch_size):
         )
     )
     current_optimizer = getattr(gaussians, '_paper_gpu_resident_optimizer', None)
-    desired_capacity = max(
-        0,
-        int(getattr(getattr(gaussians, 'args', None), 'paper_resident_capacity_blocks', 0)),
-    )
+    # Reuse the existing object in the rebinding path below.  Without this
+    # alias, the resident_ssd_cache branch references the local constructor
+    # variable before it is assigned whenever no recreation is needed.
+    resident_optimizer = current_optimizer
+    if current_optimizer is not None:
+        current_state_mode = str(
+            getattr(current_optimizer, "state_mode", "resident_blocks")
+        ).lower()
+        if current_state_mode != state_mode:
+            raise RuntimeError(
+                "Cannot change the resident optimizer state mode after the optimizer "
+                f"has been created: current={current_state_mode!r}, requested={state_mode!r}"
+            )
     needs_recreate = (
         current_optimizer is None
+        or getattr(current_optimizer, '_paper_optimizer_algorithm', None) != algorithm
         or getattr(current_optimizer, 'batch_size', None) != batch_size
         or getattr(current_optimizer, 'block_size', desired_block_size) != desired_block_size
-        or getattr(current_optimizer, 'capacity_blocks', desired_capacity) != desired_capacity
     )
     if needs_recreate:
-        gaussians._paper_gpu_resident_optimizer = GPUResidentAdam(
+        optimizer_args = getattr(gaussians, "args", None)
+        resume_metadata = getattr(optimizer_args, "_pure_ssd_resume_manifest", None)
+        if resume_metadata is None:
+            resume_metadata = getattr(gaussians, "_pure_ssd_resume_manifest", None)
+        resume_metadata = resume_metadata if isinstance(resume_metadata, dict) else {}
+        saved_state_mode = str(resume_metadata.get("optimizer_state_mode", "cold_start"))
+        if saved_state_mode == "resident_blocks" and state_mode != "resident_blocks":
+            raise ValueError("Resident checkpoint requires resident_blocks mode")
+        if saved_state_mode == "resident_blocks" and getattr(
+            gaussians, "_paper_resident_checkpoint_restored", False
+        ):
+            raise RuntimeError("Cannot recreate a checkpoint-restored resident optimizer")
+        optimizer_options = {}
+        if algorithm == "adam" and update_clip_lr_multiple != 0.0:
+            optimizer_options["update_clip_lr_multiple"] = update_clip_lr_multiple
+        resident_optimizer = optimizer_type(
             batch_size=batch_size,
             block_size=desired_block_size,
-            capacity_blocks=desired_capacity,
+            # Planner capacity is global in distributed mode; storage grows from
+            # the actual rank-local resident set in set_resident_blocks().
+            capacity_blocks=0,
             device='cuda',
+            **optimizer_options,
         )
+        resident_optimizer._paper_optimizer_algorithm = algorithm
+        if state_mode == "resident_blocks" and saved_state_mode == "resident_blocks":
+            if algorithm != "adam":
+                raise ValueError("Resident checkpoint supports only Adam")
+            state_manifest = resume_metadata.get("optimizer_state_manifest")
+            if not state_manifest:
+                raise ValueError("Resident checkpoint is missing optimizer_state_manifest")
+            distributed_context = getattr(optimizer_args, "_tide_distributed_context", None)
+            owner = getattr(optimizer_args, "_tide_block_owner", None)
+            if (distributed_context is not None
+                    and getattr(distributed_context, "enabled", False) and owner is not None):
+                resident_optimizer.bind_block_owner(owner, distributed_context.rank)
+            restored = resident_optimizer.restore_resident_checkpoint(state_manifest)
+            expected_step = resume_metadata.get("_tide_global_optimizer_step")
+            if expected_step is None and "next_iteration" in resume_metadata:
+                expected_step = max(0, (int(resume_metadata["next_iteration"]) - 1) // int(batch_size))
+            if expected_step is not None and int(restored["global_optimizer_step"]) != int(expected_step):
+                raise ValueError("Resident checkpoint global_optimizer_step mismatch")
+            gaussians._paper_resident_checkpoint_restored = True
+        elif state_mode == "resident_cpu_cache":
+            resident_optimizer.enable_cpu_state_cache()
+        elif state_mode == "resident_ssd_cache":
+            block_reader = getattr(gaussians, "_block_reader", None)
+            cache_manager = getattr(block_reader, "_cache", None)
+            optimizer_args = getattr(gaussians, "args", None)
+            use_extent = bool(
+                getattr(optimizer_args, "paper_optimizer_state_extent", True)
+            )
+            if use_extent and cache_manager is not None:
+                resident_optimizer.enable_state_extent(
+                    cache_manager,
+                    encode_queue_size=int(getattr(
+                        optimizer_args, "paper_optimizer_state_encode_queue_size", 256
+                    )),
+                    quantization=str(
+                        getattr(
+                            optimizer_args,
+                            "paper_optimizer_state_quantization",
+                            "off",
+                        )
+                    ).lower(),
+                    qtile_size=int(
+                        getattr(
+                            optimizer_args,
+                            "paper_optimizer_state_quant_tile_size",
+                            512,
+                        )
+                    ),
+                )
+            else:
+                state_dir = getattr(gaussians, "_paper_optimizer_state_dir", None)
+                if not state_dir:
+                    raise RuntimeError(
+                        "resident_ssd_cache requires gaussians._paper_optimizer_state_dir"
+                    )
+                resident_optimizer.enable_ssd_state_cache(
+                    state_dir,
+                    resume_manifest=getattr(
+                        gaussians,
+                        "_paper_optimizer_state_resume_manifest",
+                        None,
+                    ),
+                    allow_cold_start=True,
+                )
+                if cache_manager is not None:
+                    resident_optimizer.bind_gaussian_cache(cache_manager)
+        distributed_context = getattr(getattr(gaussians, "args", None), "_tide_distributed_context", None)
+        owner = getattr(getattr(gaussians, "args", None), "_tide_block_owner", None)
+        if (
+            state_mode == "resident_ssd_cache"
+            and distributed_context is not None
+            and getattr(distributed_context, "enabled", False)
+            and owner is not None
+        ):
+            resident_optimizer.bind_block_owner(owner, distributed_context.rank)
+        gaussians._paper_gpu_resident_optimizer = resident_optimizer
+    elif algorithm == "adam" and getattr(current_optimizer, "update_clip_lr_multiple", 0.0) != update_clip_lr_multiple:
+        raise RuntimeError("Cannot change the Adam update clip after the optimizer has been created")
+    elif state_mode == "resident_ssd_cache":
+        # The block reader can be constructed after the optimizer object on a
+        # resume path.  Bind once it becomes available rather than silently
+        # falling back to GPU-eviction-driven SSD writeback.
+        if getattr(resident_optimizer, "_gaussian_cache", None) is None:
+            block_reader = getattr(gaussians, "_block_reader", None)
+            cache_manager = getattr(block_reader, "_cache", None)
+            if cache_manager is not None:
+                resident_optimizer.bind_gaussian_cache(cache_manager)
+        distributed_context = getattr(getattr(gaussians, "args", None), "_tide_distributed_context", None)
+        owner = getattr(getattr(gaussians, "args", None), "_tide_block_owner", None)
+        if (
+            distributed_context is not None
+            and getattr(distributed_context, "enabled", False)
+            and owner is not None
+            and getattr(resident_optimizer, "_state_block_owner", None) is None
+        ):
+            resident_optimizer.bind_block_owner(owner, distributed_context.rank)
     return gaussians._paper_gpu_resident_optimizer
 
 
 def shutdown_gpu_resident_optimizer(gaussians=None):
     if gaussians is None:
         return
+    optimizer = getattr(gaussians, '_paper_gpu_resident_optimizer', None)
+    if optimizer is not None and hasattr(optimizer, "close"):
+        optimizer.close()
     if hasattr(gaussians, '_paper_gpu_resident_optimizer'):
         gaussians._paper_gpu_resident_optimizer = None
 
@@ -127,6 +291,8 @@ def ensure_local_to_global_mapping(gaussians, total_n_gaussians: int, *, log_fil
                 rebuilt_global_ids.extend(range(start_idx, end_idx))
 
     manager.local_to_global_idx = torch.tensor(rebuilt_global_ids, dtype=torch.long, device=device)
+    if hasattr(manager, "bump_layout_version"):
+        manager.bump_layout_version()
     if context:
         utils.print_rank_0(
             f"[SSD MAP] Rebuilt local_to_global_idx in {context}: {manager.local_to_global_idx.numel()} entries"
@@ -156,11 +322,11 @@ from strategies.tide_engine.runtime import (
     log_empty_paper_projection_cameras as _log_empty_paper_projection_cameras,
     log_empty_stage2_loaded_gaussians as _log_empty_stage2_loaded_gaussians,
     log_filters_local_reordered as _log_filters_local_reordered,
+    log_paper_gaussian_projection_metrics as _log_paper_gaussian_projection_metrics,
     log_paper_block_sets as _log_paper_block_sets,
     log_paper_batch_debug as _log_paper_batch_debug,
     log_paper_block_visibility_debug as _log_paper_block_visibility_debug,
     log_paper_gpu_working_set_parameters as _log_paper_gpu_working_set_parameters,
-    log_paper_perf_profile as _log_paper_perf_profile,
     log_paper_warm_layer_metrics as _log_paper_warm_layer_metrics,
     log_ssd_stage1_debug as _log_ssd_stage1_debug,
     log_early_delta_hint as _log_early_delta_hint,
@@ -186,7 +352,7 @@ from strategies.tide_engine.runtime import (
     write_paper_phase1_log as _write_paper_phase1_log,
 )
 
-# 全局双缓冲 GPU 管理器
+# Global double-buffer GPU manager.
 _double_buffer_gpu: Optional[DoubleBufferGPUWorkingSet] = None
 
 def get_double_buffer_gpu(
@@ -195,7 +361,7 @@ def get_double_buffer_gpu(
     device: str = 'cuda',
     verbose: bool = False,
 ) -> DoubleBufferGPUWorkingSet:
-    """获取或创建全局双缓冲 GPU 管理器"""
+    """Get or create the global double-buffer GPU manager."""
     global _double_buffer_gpu
     if _double_buffer_gpu is None:
         _double_buffer_gpu = DoubleBufferGPUWorkingSet(
@@ -207,27 +373,14 @@ def get_double_buffer_gpu(
     return _double_buffer_gpu
 
 def shutdown_double_buffer_gpu():
-    """关闭双缓冲 GPU 管理器"""
+    """Shut down the double-buffer GPU manager."""
     global _double_buffer_gpu
     if _double_buffer_gpu is not None:
         _double_buffer_gpu.clear()
         _double_buffer_gpu = None
 
 import numpy as np
-from gsplat import (
-    fully_fused_projection,
-    spherical_harmonics,
-    isect_tiles,
-    isect_offset_encode,
-    rasterize_to_pixels,
-)
-from clm_kernels import (
-    send_shs2gpu_stream,
-    send_shs2cpu_grad_buffer_stream,
-    send_shs2gpu_stream_retention,
-    send_shs2cpu_grad_buffer_stream_retention,
-    spherical_harmonics_bwd_inplace,
-)
+from strategies.tide_engine.optimizer_clock import _positive_index, optimizer_step_from_iteration
 from densification import update_densification_stats_offload_accum_grads
 from strategies.base_engine import (
     torch_compiled_loss,
@@ -235,8 +388,6 @@ from strategies.base_engine import (
     calculate_filters,
     pipeline_forward_one_step,
 )
-
-
 
 
 def _collect_updated_block_ids(filters, block_size: int, total_n_gaussians: Optional[int] = None):
@@ -435,12 +586,16 @@ def _build_updated_blocks_dict_from_gpu(
     total_n_gaussians: int,
     block_size: int,
     gpu_working_set_manager,
+    origin_iteration: Optional[int] = None,
 ):
     """Start a pinned, batched D2H writeback for the updated resident blocks."""
     if gpu_working_set_manager is None or not updated_block_ids:
         return {}
     _ = total_n_gaussians, block_size
-    pending = gpu_working_set_manager.stage_updated_blocks(updated_block_ids)
+    pending = gpu_working_set_manager.stage_updated_blocks(
+        updated_block_ids,
+        origin_iteration=origin_iteration,
+    )
     return pending if pending is not None else {}
 
 
@@ -468,6 +623,15 @@ def pipeline_forward_one_step_shs_inplace(
     pipe_args,
     use_autograd_for_sh=False,  # New parameter: whether to use autograd for SH
 ):
+    import clm_kernels
+    from gsplat import (
+        fully_fused_projection,
+        spherical_harmonics,
+        isect_tiles,
+        isect_offset_encode,
+        rasterize_to_pixels,
+    )
+
     MICRO_BATCH_SIZE = 1  # NOTE: microbatch here only contains one camera.
 
     viewmat = camera.world_view_transform.transpose(0, 1)  # why transpose
@@ -477,21 +641,71 @@ def pipeline_forward_one_step_shs_inplace(
     image_width = int(utils.get_img_width())
     image_height = int(utils.get_img_height())
 
-    batched_radiis, batched_means2D, batched_depths, batched_conics, _ = (
-        fully_fused_projection(
-            means=filtered_xyz_gpu,  # (N, 3)
-            covars=None,
-            quats=filtered_rotation_gpu,
-            scales=filtered_scaling_gpu,
-            viewmats=viewmat.unsqueeze(0),
-            Ks=K.unsqueeze(0),
-            width=image_width,
-            height=image_height,
-            packed=False,
-        )
-    )  # (1, N), (1, N, 2), (1, N), (1, N, 3), (1, N)
+    with tide_range("tide.gpu.forward.projection"):
+        batched_radiis, batched_means2D, batched_depths, batched_conics, _ = (
+            fully_fused_projection(
+                means=filtered_xyz_gpu,  # (N, 3)
+                covars=None,
+                quats=filtered_rotation_gpu,
+                scales=filtered_scaling_gpu,
+                viewmats=viewmat.unsqueeze(0),
+                Ks=K.unsqueeze(0),
+                width=image_width,
+                height=image_height,
+                packed=False,
+            )
+        )  # (1, N), (1, N, 2), (1, N), (1, N, 3), (1, N)
 
     batched_means2D.retain_grad()  # this is only for training.
+
+    batched_opacities = filtered_opacity_gpu.squeeze(1).unsqueeze(0)
+    tile_mode = str(
+        getattr(utils.get_args(), "tide_tile_contribution_mode", "off")
+    ).lower()
+    tile_threshold = float(
+        getattr(utils.get_args(), "tide_tile_alpha_threshold", 1.0 / 255.0)
+    )
+    projection_mask = (
+        (batched_radiis > 0).all(dim=-1)
+        if batched_radiis.dim() == batched_means2D.dim()
+        else batched_radiis > 0
+    )
+    if tile_mode == "off":
+        tile_keep_mask = projection_mask
+        tile_counts = torch.zeros(
+            (5,), dtype=torch.long, device=batched_means2D.device
+        )
+    else:
+        with tide_range("tide.gpu.forward.tile_mask"):
+            tile_keep_mask, candidate_counts, contributing_counts = (
+                clm_kernels.tile_contribution_mask(
+                    batched_means2D,
+                    batched_conics,
+                    batched_opacities,
+                    batched_radiis,
+                    image_width,
+                    image_height,
+                    TILE_SIZE,
+                    tile_threshold,
+                )
+            )
+        tile_counts = torch.stack(
+            (
+                projection_mask.sum(dtype=torch.long),
+                tile_keep_mask.sum(dtype=torch.long),
+                candidate_counts.sum(dtype=torch.long),
+                candidate_counts[tile_keep_mask].sum(dtype=torch.long),
+                contributing_counts.sum(dtype=torch.long),
+            )
+        )
+        if tile_mode == "apply":
+            radius_mask = tile_keep_mask
+            if batched_radiis.dim() == radius_mask.dim() + 1:
+                radius_mask = radius_mask.unsqueeze(-1)
+            batched_radiis = torch.where(
+                radius_mask, batched_radiis, torch.zeros_like(batched_radiis)
+            )
+    effective_sh_mask = tile_keep_mask if tile_mode == "apply" else None
 
     sh_degree = gaussians.active_sh_degree
     camtoworlds = camera.camtoworlds
@@ -505,23 +719,29 @@ def pipeline_forward_one_step_shs_inplace(
     if use_autograd_for_sh:
         # GPU-resident path: let PyTorch autograd handle SH gradients.
         # This is cleaner and avoids manual gradient computation
-        batched_colors_origin = spherical_harmonics(
-            degrees_to_use=sh_degree, dirs=dirs, coeffs=filtered_shs
-        )
+        with tide_range("tide.gpu.forward.sh"):
+            batched_colors_origin = spherical_harmonics(
+                degrees_to_use=sh_degree,
+                dirs=dirs,
+                coeffs=filtered_shs,
+                masks=effective_sh_mask,
+            )
         batched_colors_detached = batched_colors_origin  # No detach needed!
         batched_colors = torch.clamp_min(batched_colors_origin + 0.5, 0.0)
     else:
         # Archived split-feature path: manual gradient computation for host SH features.
         dirs.retain_grad()  # Need to retain for manual backward
-        with torch.no_grad():
-            batched_colors_origin = spherical_harmonics(
-                degrees_to_use=sh_degree, dirs=dirs, coeffs=filtered_shs
-            )
+        with tide_range("tide.gpu.forward.sh"):
+            with torch.no_grad():
+                batched_colors_origin = spherical_harmonics(
+                    degrees_to_use=sh_degree,
+                    dirs=dirs,
+                    coeffs=filtered_shs,
+                    masks=effective_sh_mask,
+                )
         batched_colors_detached = batched_colors_origin.detach().requires_grad_()
         batched_colors = torch.clamp_min(batched_colors_detached + 0.5, 0.0)
     
-    batched_opacities = filtered_opacity_gpu.squeeze(1).unsqueeze(0)  # (N, 1) -> (1, N)
-
     # NOTE: In the above code, we keep the first batch dimension, even if it is always 1.
 
     # render
@@ -530,45 +750,97 @@ def pipeline_forward_one_step_shs_inplace(
     tile_height = math.ceil(image_height / float(TILE_SIZE))
 
     # flatten_ids: (C*N)
-    _, isect_ids, flatten_ids = isect_tiles(
-        means2d=batched_means2D,
-        radii=batched_radiis,
-        depths=batched_depths,
-        tile_size=TILE_SIZE,
-        tile_width=tile_width,
-        tile_height=tile_height,
-        packed=False,
-    )
-    isect_offsets = isect_offset_encode(
-        isect_ids, MICRO_BATCH_SIZE, tile_width, tile_height
-    )  # (MICRO_BATCH_SIZE, tile_height, tile_width)
+    with tide_range("tide.gpu.forward.isect"):
+        _, isect_ids, flatten_ids = isect_tiles(
+            means2d=batched_means2D,
+            radii=batched_radiis,
+            depths=batched_depths,
+            tile_size=TILE_SIZE,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            packed=False,
+        )
+        isect_offsets = isect_offset_encode(
+            isect_ids, MICRO_BATCH_SIZE, tile_width, tile_height
+        )  # (MICRO_BATCH_SIZE, tile_height, tile_width)
 
     # Rasterize to pixels. batched_rendered_image: (B, image_height, image_width, 3)
     backgrounds = (
         background.repeat(MICRO_BATCH_SIZE, 1) if background is not None else None
     )
-    rendered_image, _ = rasterize_to_pixels(
-        means2d=batched_means2D,
-        conics=batched_conics,
-        colors=batched_colors,
-        opacities=batched_opacities,
-        image_width=image_width,
-        image_height=image_height,
-        tile_size=TILE_SIZE,
-        isect_offsets=isect_offsets,
-        flatten_ids=flatten_ids,
-        backgrounds=backgrounds,
-    )
+    with tide_range("tide.gpu.forward.rasterize"):
+        rendered_image, _ = rasterize_to_pixels(
+            means2d=batched_means2D,
+            conics=batched_conics,
+            colors=batched_colors,
+            opacities=batched_opacities,
+            image_width=image_width,
+            image_height=image_height,
+            tile_size=TILE_SIZE,
+            isect_offsets=isect_offsets,
+            flatten_ids=flatten_ids,
+            backgrounds=backgrounds,
+        )
+
+    # An all-rejected tile mask can make the rasterizer return a detached
+    # background tensor. Keep backward valid and expose explicit zero grads for
+    # every GPU-resident component in that case.
+    if use_autograd_for_sh and not rendered_image.requires_grad:
+        zero_grad_anchor = (
+            filtered_xyz_gpu.sum()
+            + filtered_opacity_gpu.sum()
+            + filtered_scaling_gpu.sum()
+            + filtered_rotation_gpu.sum()
+            + filtered_shs.sum()
+        ) * 0.0
+        rendered_image = rendered_image + zero_grad_anchor
 
     rendered_image = rendered_image.squeeze(0).permute(2, 0, 1).contiguous()
-
     return (
         rendered_image,
         batched_means2D,
         batched_radiis,
         batched_colors_detached,
         dirs,
+        {
+            "projection_mask": projection_mask,
+            "keep_mask": tile_keep_mask,
+            "counts": tile_counts,
+        },
     )
+
+
+def _apply_tile_grad_filter(
+    *,
+    projection_local_ids: torch.Tensor,
+    projection_grad_components: Dict[str, torch.Tensor],
+    per_camera_tile_local_ids: List[torch.Tensor],
+) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+    """Restrict sparse optimizer inputs to this batch's tile survivors."""
+    non_empty = [
+        ids.to(device=projection_local_ids.device, dtype=torch.long)
+        for ids in per_camera_tile_local_ids
+        if ids is not None and ids.numel() > 0
+    ]
+    if not non_empty:
+        empty_ids = projection_local_ids[:0]
+        return empty_ids, {
+            name: value[:0].contiguous()
+            for name, value in projection_grad_components.items()
+        }
+
+    tile_local_ids = torch.unique(torch.cat(non_empty, dim=0), sorted=True)
+    positions = torch.searchsorted(projection_local_ids, tile_local_ids)
+    if torch.any(positions >= projection_local_ids.numel()):
+        raise RuntimeError("Tile mask produced a Gaussian outside projection rows")
+    if not torch.equal(
+        projection_local_ids.index_select(0, positions), tile_local_ids
+    ):
+        raise RuntimeError("Tile mask produced a Gaussian outside projection rows")
+    return tile_local_ids, {
+        name: value.index_select(0, positions).contiguous()
+        for name, value in projection_grad_components.items()
+    }
 
 
 import queue
@@ -589,6 +861,9 @@ def order_calculation(
     # Avoid materializing a full GPU permutation for billion-scale scenes.
     # For the TSP distance estimate we only need n_sampled probe indices, and
     # sampling with replacement has negligible duplicate rate at these scales.
+    import clm_kernels
+    import fast_tsp
+
     large_randperm_threshold = 50_000_000
 
     match bsz:
@@ -603,79 +878,74 @@ def order_calculation(
         case _:
             raise ValueError("Currently supported bsz: (4, 8, 16, 32, 64).")
 
-    torch.cuda.nvtx.range_push("init bitmap and vecs")
-    gs_bitmap = torch.zeros((n_gaussians), dtype=dtype, device="cuda")
-    # Encode bitmap: MSB->first microbatch; LSB->last microbatch
-    for i, f in enumerate(filters):
-        clm_kernels.scatter_to_bit(gs_bitmap, f, bsz - 1 - i)
+    with tide_range("tide.cpu.order.bitmap"):
+        gs_bitmap = torch.zeros((n_gaussians), dtype=dtype, device="cuda")
+        # Encode bitmap: MSB->first microbatch; LSB->last microbatch
+        for i, f in enumerate(filters):
+            clm_kernels.scatter_to_bit(gs_bitmap, f, bsz - 1 - i)
 
-    torch.cuda.nvtx.range_pop()
+    with tide_range("tide.cpu.order.distance_matrix"):
+        # Downsample.
+        if bsz >= 32:
+            n_sampled = n_gaussians // bsz**2
+        else:
+            n_sampled = n_gaussians // 32
+        n_sampled = max(1, min(n_sampled, n_gaussians))
 
-    torch.cuda.nvtx.range_push("generate distance matrix")
-    # Downsample.
-    if bsz >= 32:
-        n_sampled = n_gaussians // bsz**2
-    else:
-        n_sampled = n_gaussians // 32
-    n_sampled = max(1, min(n_sampled, n_gaussians))
+        debug_sampling_cap = None
+        if getattr(args, "debug_max_train_cameras", -1) > 0 or getattr(args, "debug_fast_init_scales", False):
+            debug_sampling_cap = 1_000_000
+            if n_sampled > debug_sampling_cap:
+                n_sampled = debug_sampling_cap
 
-    debug_sampling_cap = None
-    if getattr(args, "debug_max_train_cameras", -1) > 0 or getattr(args, "debug_fast_init_scales", False):
-        debug_sampling_cap = 1_000_000
-        if n_sampled > debug_sampling_cap:
-            n_sampled = debug_sampling_cap
-
-    if n_gaussians > large_randperm_threshold:
-        if not getattr(order_calculation, "_logged_large_n_sampling", False):
-            extra = (
-                f" Debug cap applied: {debug_sampling_cap:,}."
-                if debug_sampling_cap is not None
-                else ""
+        if n_gaussians > large_randperm_threshold:
+            if not getattr(order_calculation, "_logged_large_n_sampling", False):
+                extra = (
+                    f" Debug cap applied: {debug_sampling_cap:,}."
+                    if debug_sampling_cap is not None
+                    else ""
+                )
+                print(
+                    f"[ORDER_CALC] Large-N sampling fallback: n_gaussians={n_gaussians:,}, "
+                    f"n_sampled={n_sampled:,}. Using torch.randint instead of full randperm "
+                    f"to avoid GPU OOM.{extra}"
+                )
+                order_calculation._logged_large_n_sampling = True
+            sampled_gaussian_ids = torch.randint(
+                n_gaussians,
+                (n_sampled,),
+                generator=perm_generator,
+                device="cuda",
+                dtype=torch.int64,
             )
-            print(
-                f"[ORDER_CALC] Large-N sampling fallback: n_gaussians={n_gaussians:,}, "
-                f"n_sampled={n_sampled:,}. Using torch.randint instead of full randperm "
-                f"to avoid GPU OOM.{extra}"
+        else:
+            sampled_gaussian_ids = torch.randperm(
+                n_gaussians, generator=perm_generator, device="cuda"
+            )[:n_sampled]
+        sampled_bitmap = torch.gather(input=gs_bitmap, dim=0, index=sampled_gaussian_ids)
+        # Unzip the bimap.
+        unziped = torch.empty((bsz, n_sampled), dtype=torch.uint8, device="cuda")
+        for i in range(bsz):
+            unziped[bsz - 1 - i] = (sampled_bitmap & 1).to(torch.uint8)
+            sampled_bitmap = sampled_bitmap >> 1
+        # Compute distance matrix for archived in-batch camera reordering.
+        distance_matrix = (
+            (unziped.unsqueeze(1) ^ unziped.unsqueeze(0)).sum(dim=-1).tolist()
+        )  # intermediate result: (bsz, bsz, n_sampled) = n_gaussians
+
+    with tide_range("tide.cpu.order.tsp"):
+        ordered_cams = fast_tsp.find_tour(distance_matrix, 0.001)
+        # find the minimum sparsity camera
+        if args.reorder_by_min_sparsity_at_end:
+            min_sparsity_i = bsz - 1
+            for k in range(0, bsz - 1):
+                if len(filters[ordered_cams[k]]) < len(
+                    filters[ordered_cams[min_sparsity_i]]
+                ):
+                    min_sparsity_i = k
+            ordered_cams = (
+                ordered_cams[min_sparsity_i + 1 :] + ordered_cams[: min_sparsity_i + 1]
             )
-            order_calculation._logged_large_n_sampling = True
-        sampled_gaussian_ids = torch.randint(
-            n_gaussians,
-            (n_sampled,),
-            generator=perm_generator,
-            device="cuda",
-            dtype=torch.int64,
-        )
-    else:
-        sampled_gaussian_ids = torch.randperm(
-            n_gaussians, generator=perm_generator, device="cuda"
-        )[:n_sampled]
-    sampled_bitmap = torch.gather(input=gs_bitmap, dim=0, index=sampled_gaussian_ids)
-    # Unzip the bimap.
-    unziped = torch.empty((bsz, n_sampled), dtype=torch.uint8, device="cuda")
-    for i in range(bsz):
-        unziped[bsz - 1 - i] = (sampled_bitmap & 1).to(torch.uint8)
-        sampled_bitmap = sampled_bitmap >> 1
-    # Compute distance matrix for archived in-batch camera reordering.
-    distance_matrix = (
-        (unziped.unsqueeze(1) ^ unziped.unsqueeze(0)).sum(dim=-1).tolist()
-    )  # intermediate result: (bsz, bsz, n_sampled) = n_gaussians
-    torch.cuda.nvtx.range_pop()
-
-    torch.cuda.nvtx.range_push("solve order: tsp")
-    ordered_cams = fast_tsp.find_tour(distance_matrix, 0.001)
-    # find the minimum sparsity camera
-    if args.reorder_by_min_sparsity_at_end:
-        min_sparsity_i = bsz - 1
-        for k in range(0, bsz - 1):
-            if len(filters[ordered_cams[k]]) < len(
-                filters[ordered_cams[min_sparsity_i]]
-            ):
-                min_sparsity_i = k
-        ordered_cams = (
-            ordered_cams[min_sparsity_i + 1 :] + ordered_cams[: min_sparsity_i + 1]
-        )
-
-    torch.cuda.nvtx.range_pop()
     batched_cameras = [batched_cameras[i] for i in ordered_cams]
     filters = [filters[i] for i in ordered_cams]
     sparsity = [len(filters[i]) / float(n_gaussians) for i in range(bsz)]
@@ -693,12 +963,11 @@ def order_calculation(
             None,
         )
 
-    torch.cuda.nvtx.range_push("generate cpuadam update ls")
-    # Re-encode the bitmap based on given order
-    gs_bitmap.zero_()
-    for i, f in enumerate(filters):
-        clm_kernels.scatter_to_bit(gs_bitmap, f, bsz - 1 - i)
-
+    with tide_range("tide.cpu.order.bitmap"):
+        # Re-encode the bitmap based on given order
+        gs_bitmap.zero_()
+        for i, f in enumerate(filters):
+            clm_kernels.scatter_to_bit(gs_bitmap, f, bsz - 1 - i)
 
     if not build_legacy_update_lists:
         if build_visibility_mask and args.sparse_adam:
@@ -708,7 +977,6 @@ def order_calculation(
                 visibility_mask.scatter_(dim=0, index=f, src=src)
         else:
             visibility_mask = None
-        torch.cuda.nvtx.range_pop()
         return (
             None,
             batched_cameras,
@@ -741,45 +1009,41 @@ def order_calculation(
         ).scatter_(dim=0, index=not_touched_ids, src=src)
     else:
         visibility_mask = None
-    torch.cuda.nvtx.range_pop()
-
     # HACK: Testing bsz=32/64 for now
-    torch.cuda.nvtx.range_push("precompute sums")
-    ps_grid_size, ps_blk_size = (64, 256)
-    tmp_buffer = torch.empty(
-        (bsz - 1, ps_grid_size * ps_blk_size), dtype=torch.int, device="cuda"
-    )  # 31 * #t
-    clm_kernels.compute_cnt_h(gs_bitmap, tmp_buffer, ps_grid_size, ps_blk_size)
-    cnt_d = torch.sum(tmp_buffer, dim=1).flatten()
-    filter_len = torch.tensor([len(f) for f in filters], device="cuda")
-    cnt_h = filter_len[1:] - cnt_d
-    cnt_g = filter_len[:-1] - cnt_d
+    with tide_range("tide.cpu.order.counts"):
+        ps_grid_size, ps_blk_size = (64, 256)
+        tmp_buffer = torch.empty(
+            (bsz - 1, ps_grid_size * ps_blk_size), dtype=torch.int, device="cuda"
+        )  # 31 * #t
+        clm_kernels.compute_cnt_h(gs_bitmap, tmp_buffer, ps_grid_size, ps_blk_size)
+        cnt_d = torch.sum(tmp_buffer, dim=1).flatten()
+        filter_len = torch.tensor([len(f) for f in filters], device="cuda")
+        cnt_h = filter_len[1:] - cnt_d
+        cnt_g = filter_len[:-1] - cnt_d
 
-    torch.cuda.nvtx.range_pop()
     del gs_bitmap, tmp_buffer, filter_len
 
-    torch.cuda.nvtx.range_push("transfer cpuadam update list and sums to cpu")
-    cnt_h, cnt_d, cnt_g = (
-        cnt_h.to(torch.int64),
-        cnt_d.to(torch.int64),
-        cnt_g.to(torch.int64),
-    )  # Then, cnt_h, cnt_d, cnt_g shares the same types with update_ls.
-    data2cpu_ls = update_ls + [
-        cnt_h,
-        cnt_d,
-        cnt_g,
-    ]  # update_ls, cnt_h, cnt_d, cnt_g should all be int64.
-    cat_data2cpu = torch.cat(data2cpu_ls, dim=0).to(torch.int32)
-    cat_data2cpu_h = torch.empty_like(cat_data2cpu, device="cpu", pin_memory=True)
-    data2cpu_dim = [len(d) for d in data2cpu_ls]
-    cat_data2cpu_h.copy_(cat_data2cpu)
-    data2cpu_ls_h = torch.split(cat_data2cpu_h, data2cpu_dim, dim=0)
-    assert len(data2cpu_ls_h) == bsz + 4
-    update_ls_cpu = data2cpu_ls_h[: bsz + 1]
-    cnt_h = data2cpu_ls_h[-3]
-    cnt_d = data2cpu_ls_h[-2]
-    cnt_g = data2cpu_ls_h[-1]
-    torch.cuda.nvtx.range_pop()
+    with tide_range("tide.gpu.writeback.d2h"):
+        cnt_h, cnt_d, cnt_g = (
+            cnt_h.to(torch.int64),
+            cnt_d.to(torch.int64),
+            cnt_g.to(torch.int64),
+        )  # Then, cnt_h, cnt_d, cnt_g shares the same types with update_ls.
+        data2cpu_ls = update_ls + [
+            cnt_h,
+            cnt_d,
+            cnt_g,
+        ]  # update_ls, cnt_h, cnt_d, cnt_g should all be int64.
+        cat_data2cpu = torch.cat(data2cpu_ls, dim=0).to(torch.int32)
+        cat_data2cpu_h = torch.empty_like(cat_data2cpu, device="cpu", pin_memory=True)
+        data2cpu_dim = [len(d) for d in data2cpu_ls]
+        cat_data2cpu_h.copy_(cat_data2cpu)
+        data2cpu_ls_h = torch.split(cat_data2cpu_h, data2cpu_dim, dim=0)
+        assert len(data2cpu_ls_h) == bsz + 4
+        update_ls_cpu = data2cpu_ls_h[: bsz + 1]
+        cnt_h = data2cpu_ls_h[-3]
+        cnt_d = data2cpu_ls_h[-2]
+        cnt_g = data2cpu_ls_h[-1]
 
     finish_indices_filters = update_ls_cpu
 
@@ -830,32 +1094,110 @@ def clm_offload_train_one_batch(
     perm_generator,
     storage_adapter=None,
     training_schedule=None,
+    optimizer_step=None,
 ):
+    import clm_kernels
+    from clm_kernels import (
+        send_shs2gpu_stream,
+        send_shs2cpu_grad_buffer_stream,
+        send_shs2gpu_stream_retention,
+        send_shs2cpu_grad_buffer_stream_retention,
+        spherical_harmonics_bwd_inplace,
+    )
+
     args = utils.get_args()
     iteration = utils.get_cur_iter()
     log_file = utils.get_log_file()
 
-    # ========================================================================
-    # [PERF PROFILE] Lightweight per-iteration stage timer (prints every 50 iters)
-    # ========================================================================
-    import time as _time
-    _perf_t = {}
-    # iterations step by bsz (1, 65, 129, ...), so "% 50 == 1" only fires once
-    # use a counter that increments per batch instead
-    if not hasattr(clm_offload_train_one_batch, '_batch_count'):
-        clm_offload_train_one_batch._batch_count = 0
-    clm_offload_train_one_batch._batch_count += 1
-    _perf_log = (clm_offload_train_one_batch._batch_count % 5 == 1)  # log every 5 batches
-    def _ts(name):
-        _perf_t[name] = _time.perf_counter()
-    _ts('iter_start')
+    # Detailed metrics use the existing writer with an ``off`` context.  This
+    # is observability only: the legacy engine remains the execution path.
+    legacy_metrics_enabled = bool(
+        storage_adapter is not None
+        and getattr(args, "tide_detailed_metrics", False)
+    )
+    legacy_grad_metrics_enabled = bool(
+        storage_adapter is not None
+        and getattr(args, "tide_grad_zero_metrics", False)
+    )
+    legacy_metrics_writer = None
+    legacy_metrics_collector = None
+    legacy_cache_before = None
+    legacy_gpu_ranges = {}
+    if legacy_metrics_enabled or legacy_grad_metrics_enabled:
+        legacy_context = get_distributed_context(args)
+        legacy_metrics_writer = get_distributed_metrics_writer(
+            gaussians, legacy_context
+        )
+    if legacy_metrics_enabled:
+        legacy_metrics_collector = get_legacy_cuda_metrics_collector(
+            gaussians, legacy_context
+        )
+        legacy_metrics_collector.flush_ready()
+        # TieredCache tags foreground urgent reads with this value.  The
+        # gaussian-sharded engine already does this before resident loading;
+        # keep the legacy metrics path semantically identical.
+        storage_adapter.cache.set_foreground_iteration(iteration)
+        legacy_cache_before = storage_adapter.cache.get_stats()
+
+    def _legacy_cuda_range(field, *, name, detail=None):
+        if not legacy_metrics_enabled:
+            return None
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start_ns = time.perf_counter_ns()
+        start.record()
+        return {
+            "field": field,
+            "start": start,
+            "end": end,
+            "start_ns": start_ns,
+            "name": name,
+            "detail": detail,
+            "lane": "gpu",
+        }
+
+    def _legacy_cuda_range_end(token):
+        if token is None:
+            return
+        token["end"].record()
+        legacy_gpu_ranges.setdefault(token["field"], []).append(token)
+
+    # Keep the existing working-set diagnostic cadence.
+    count = getattr(clm_offload_train_one_batch, "_batch_count", 0) + 1
+    clm_offload_train_one_batch._batch_count = count
+    log_working_set = count % 5 == 1
 
     # ============================================================================
     # STAGE 0: SSD Prefetch (Async, Non_blocking)
     # ============================================================================
 
-    current_camera_ids = [cam.global_idx for cam in batched_cameras]
     bsz = len(batched_cameras)
+    expected_step = optimizer_step_from_iteration(iteration, int(getattr(args, "bsz", bsz)))
+    if optimizer_step is not None:
+        optimizer_step = _positive_index(optimizer_step, "optimizer_step")
+    if optimizer_step is not None and optimizer_step != expected_step:
+        raise ValueError("optimizer_step disagrees with the iteration-derived step")
+    optimizer_step = expected_step
+    projection_cameras = list(batched_cameras)
+    grad_zero_sample_due = bool(
+        legacy_metrics_writer is not None
+        and legacy_metrics_writer.should_write_grad_zero(optimizer_step)
+    )
+    tile_contribution_mode = str(
+        getattr(args, "tide_tile_contribution_mode", "off")
+    ).lower()
+    tile_alpha_threshold = float(
+        getattr(args, "tide_tile_alpha_threshold", 1.0 / 255.0)
+    )
+    optimizer_algorithm = str(
+        getattr(args, "paper_optimizer_algorithm", "adam")
+    ).lower()
+    current_camera_ids = [cam.global_idx for cam in batched_cameras]
+    resident_camera_ids = current_camera_ids
+    legacy_block_cull_ms = 0.0
+    legacy_block_cull_metrics = {}
+    legacy_retention_stats = {}
+    legacy_next_plan_metrics = {}
 
     stage0_execution_mode = _run_stage0_schedule_interaction(
         storage_adapter=storage_adapter,
@@ -921,14 +1263,11 @@ def clm_offload_train_one_batch(
         log_file=log_file,
     )
 
-    _ts('stage1_setup_done')
 
     # ============================================================================
     # STAGE 1.5: [SSD HOOK] Block-level Culling & Load from SSD
     # ============================================================================
     if storage_adapter is not None:
-        torch.cuda.nvtx.range_push("SSD: block-level culling and loading")
-
         _log_paper_batch_debug(
             enabled=paper_debug_logging,
             iteration=iteration,
@@ -937,19 +1276,43 @@ def clm_offload_train_one_batch(
         )
 
         # Step 1: collect coarse block visibility for this camera batch.
-        with torch.cuda.nvtx.range("Tide activation: current block culling"):
+        with tide_range("tide.cull.block"):
+            legacy_cull_start_ns = time.perf_counter_ns()
             _, current_camera_blocks = storage_adapter.get_visible_blocks_batch(
-                current_camera_ids
+                resident_camera_ids
             )
+            legacy_block_cull_ms = (
+                time.perf_counter_ns() - legacy_cull_start_ns
+            ) / 1e6
+            legacy_block_cull_metrics = dict(
+                getattr(storage_adapter, "_batch_cull_metrics", {}) or {}
+            )
+            if legacy_metrics_writer is not None:
+                legacy_metrics_writer.write_timeline_event(
+                    name="block_cull_current",
+                    lane="cpu",
+                    start_ns=legacy_cull_start_ns,
+                    end_ns=time.perf_counter_ns(),
+                    iteration=iteration,
+                    timing_source="host_monotonic",
+                    detail="legacy_Kt_get_visible_blocks_batch",
+                )
             visible_block_ids_set = set()
             cam_to_blocks = {}  # Track per-camera block visibility
-            for cam_global_idx in current_camera_ids:
+            for cam_global_idx in resident_camera_ids:
                 blocks = current_camera_blocks[int(cam_global_idx)]
                 visible_block_ids_set.update(blocks)
                 cam_to_blocks[cam_global_idx] = len(blocks)
 
         visible_block_ids = sorted(list(visible_block_ids_set))
-        
+        gradient_active_block_ids = sorted(
+            {
+                block_id
+                for camera_id in current_camera_ids
+                for block_id in current_camera_blocks[int(camera_id)]
+            }
+        )
+
         _log_paper_block_visibility_debug(
             enabled=paper_debug_logging,
             iteration=iteration,
@@ -971,7 +1334,7 @@ def clm_offload_train_one_batch(
                 f"    2. Cameras are far outside scene bounds\n"
                 f"    3. Block bounds computed incorrectly\n"
             )
-            
+
             # Include camera positions to diagnose dataset/culling mismatches.
             for i, cam in enumerate(batched_cameras):
                 R = np.array(cam.R).reshape(3, 3)
@@ -1003,12 +1366,12 @@ def clm_offload_train_one_batch(
         paper_block_sets = None
         paper_plan_future = None
         paper_ab_buffer_source = None
-        should_log_paper_sets = is_paper_ssd_mode and (iteration == 1 or _perf_log or iteration % 500 == 0)
+        should_log_paper_sets = is_paper_ssd_mode and (iteration == 1 or log_working_set or iteration % 500 == 0)
         resident_recency_scores = dict(
             getattr(gaussians, '_paper_resident_recency_scores', {})
         ) if is_paper_ssd_mode else {}
 
-        # Step 2: 获取数据 — execution-mode dependent
+        # Step 2: Load data; behavior depends on the execution mode.
         # fast_ram: read cold blocks directly from _unified_params pinned memory
         # paper: wait for the SSD->RAM async pipeline and consume RAM cache blocks
         if use_fast_ram_ssd_path:
@@ -1097,7 +1460,8 @@ def clm_offload_train_one_batch(
                 # Load the resident working set.
                 # Data flow: SSD → RAM → GPU.
                 # ================================================================
-                torch.cuda.nvtx.range_push("SSD→RAM→GPU: Load resident blocks")
+                # CPU cache lookup, H2D transfer, and GPU slot binding are traced
+                # separately in the loading helpers below.
                 
                 # ============================================================
                 # Archived non-paper retention path. Paper mode uses Tide
@@ -1137,9 +1501,9 @@ def clm_offload_train_one_batch(
                             f"  Blocks in RAM cache: {len(active_blocks_ram)}\n"
                         )
                         log_file.write(f"[SKIP ITERATION] Skipping iteration {iteration} due to missing data\n")
-                        torch.cuda.nvtx.range_pop()
                         return [], list(range(len(batched_cameras))), 0.0
                 
+                legacy_load_start_ns = time.perf_counter_ns()
                 if is_paper_ssd_mode:
                     gpu_tensors, retention_stats, used_paper_prefetch_buffer, paper_ab_buffer_source = _load_paper_stage1_working_set(
                         gaussians=gaussians,
@@ -1169,6 +1533,17 @@ def clm_offload_train_one_batch(
                         enable_retention=enable_retention,
                         unified_params=gaussians._unified_params if (active_block_reader is None and use_fast_ram_ssd_path) else None,
                         block_reader=active_block_reader,
+                    )
+                legacy_retention_stats = dict(retention_stats or {})
+                if legacy_metrics_writer is not None:
+                    legacy_metrics_writer.write_timeline_event(
+                        name="resident_load",
+                        lane="cpu",
+                        start_ns=legacy_load_start_ns,
+                        end_ns=time.perf_counter_ns(),
+                        iteration=iteration,
+                        timing_source="host_monotonic",
+                        detail="legacy_resident_activation_or_sync_materialization",
                     )
                 
                 # Create nn.Parameters for training (gradients will accumulate here)
@@ -1289,9 +1664,6 @@ def clm_offload_train_one_batch(
                             f"  Bandwidth Savings: ~{cumulative_stats['bandwidth_savings_ratio']*100:.1f}%\n\n"
                         )
 
-                torch.cuda.nvtx.range_pop()
-
-                
             else:
                 # ================================================================
                 # Archived fallback: write into full GPU parameter arrays.
@@ -1338,17 +1710,12 @@ def clm_offload_train_one_batch(
 
                     loaded_gaussian_mask[start_idx:end_idx] = True
 
-        torch.cuda.nvtx.range_pop()
-
-    _ts('stage1_5_ssd_done')
 
     # ============================================================================
-    # STAGE 2: Gaussian-level Culling (精细剔除)
+    # STAGE 2: Gaussian-level culling.
     # ============================================================================
     with torch.no_grad():
         if storage_adapter is not None:
-            torch.cuda.nvtx.range_push("compact_and_calculate_filters")
-
             loaded_gaussian_ids = _resolve_stage2_loaded_gaussian_ids(
                 gaussians=gaussians,
                 loaded_gaussian_mask=loaded_gaussian_mask,
@@ -1371,7 +1738,6 @@ def clm_offload_train_one_batch(
                 log_file=log_file,
             )
             if empty_loaded_result is not None:
-                torch.cuda.nvtx.range_pop()
                 return empty_loaded_result
 
             # ================================================================
@@ -1391,7 +1757,7 @@ def clm_offload_train_one_batch(
                 opacity_compact=opacity_compact,
                 scaling_compact=scaling_compact,
                 rotation_compact=rotation_compact,
-                batched_cameras=batched_cameras,
+                batched_cameras=projection_cameras,
                 log_file=log_file,
             )
             
@@ -1432,13 +1798,30 @@ def clm_offload_train_one_batch(
                 inside = (cam0_pos >= xyz_min).all() and (cam0_pos <= xyz_max).all()
                 print(f"  Camera[0] inside Gaussian bounds: {inside}")
             
-            filters_compact, _, _ = calculate_filters(
-                batched_cameras,
-                xyz_compact,
-                opacity_compact,
-                scaling_compact,
-                rotation_compact,
+            legacy_filter_range = _legacy_cuda_range(
+                "gaussian_projection_cull_ms",
+                name="legacy_gaussian_filter",
+                detail="calculate_filters_on_compact_resident_set",
             )
+            with tide_range("tide.cull.gaussian_filter"):
+                filters_compact, projection_camera_ids, projection_gaussian_ids = calculate_filters(
+                    projection_cameras,
+                    xyz_compact,
+                    opacity_compact,
+                    scaling_compact,
+                    rotation_compact,
+                )
+            _legacy_cuda_range_end(legacy_filter_range)
+
+            if should_log_paper_sets:
+                _log_paper_gaussian_projection_metrics(
+                    iteration=iteration,
+                    num_cameras=len(projection_cameras),
+                    resident_gaussians=num_loaded,
+                    camera_ids=projection_camera_ids,
+                    gaussian_ids=projection_gaussian_ids,
+                    log_file=log_file,
+                )
             
             # ====================================================================
             # Optional debug-frustum diagnostics after calculate_filters.
@@ -1467,7 +1850,7 @@ def clm_offload_train_one_batch(
                 print(f"    Cameras without Gaussians: {empty_cams}/{len(num_visible_per_cam)}")
                 
                 if empty_cams > 0:
-                    print(f"\n  ⚠️  {empty_cams}/{len(batched_cameras)} cameras see ZERO Gaussians after projection!")
+                    print(f"\n  ⚠️  {empty_cams}/{len(projection_cameras)} cameras see ZERO Gaussians after projection!")
                     print(f"  Possible causes:")
                     print(f"    1. Opacity too low (check mean opacity above)")
                     print(f"    2. Scale too small (projected radius < radius_clip={utils.get_args().radius_clip})")
@@ -1494,6 +1877,16 @@ def clm_offload_train_one_batch(
                 filters_compact=filters_compact,
                 local_to_global=local_to_global,
             )
+            if (
+                len(filters_local) != len(projection_cameras)
+                or len(filters_global) != len(projection_cameras)
+            ):
+                raise RuntimeError(
+                    "Gaussian culling did not return one filter per batch camera: "
+                    f"cameras={len(projection_cameras)}, "
+                    f"local_filters={len(filters_local)}, "
+                    f"global_filters={len(filters_global)}"
+                )
             
             # Store both for later use
             # filters_local: used in STAGE 4 for gaussians._xyz[this_filter_local]
@@ -1510,11 +1903,12 @@ def clm_offload_train_one_batch(
 
             camera_ids = None
             gaussian_ids = None
+            projection_camera_ids = None
+            projection_gaussian_ids = None
 
             # Cleanup - but keep filters_compact info in filters_local
             del xyz_compact, opacity_compact, scaling_compact, rotation_compact, filters_compact
 
-            torch.cuda.nvtx.range_pop()
         else:
             # Archived split-feature path uses full-tensor Gaussian culling.
             xyz_gpu = gaussians.get_xyz
@@ -1522,17 +1916,22 @@ def clm_offload_train_one_batch(
             scaling_gpu_origin = gaussians.get_scaling
             rotation_gpu_origin = gaussians.get_rotation
 
-            torch.cuda.nvtx.range_push("calculate_filters")
             # Filters: list of indices indicating which gaussians are visible per camera
-            filters, camera_ids, gaussian_ids = calculate_filters(
-                batched_cameras,
-                xyz_gpu,
-                opacity_gpu_origin,
-                scaling_gpu_origin,
-                rotation_gpu_origin,
+            legacy_filter_range = _legacy_cuda_range(
+                "gaussian_projection_cull_ms",
+                name="legacy_gaussian_filter",
+                detail="calculate_filters",
             )
+            with tide_range("tide.cull.gaussian_filter"):
+                filters, camera_ids, gaussian_ids = calculate_filters(
+                    projection_cameras,
+                    xyz_gpu,
+                    opacity_gpu_origin,
+                    scaling_gpu_origin,
+                    rotation_gpu_origin,
+                )
+            _legacy_cuda_range_end(legacy_filter_range)
             del opacity_gpu_origin, scaling_gpu_origin, rotation_gpu_origin
-            torch.cuda.nvtx.range_pop()
     
     # ========================================================================
     # [STATISTICS] Block Visibility Analysis (controlled by --log_block_visibility)
@@ -1659,7 +2058,6 @@ def clm_offload_train_one_batch(
     # Prepare archived camera reordering and visibility bookkeeping.
     # ========================================================================
     # Sort cameras to maximize gaussian overlap between consecutive frames (better caching)
-    torch.cuda.nvtx.range_push("sort cameras")
     build_legacy_update_lists = not (is_paper_ssd_mode and gaussians.use_gpu_features)
     build_visibility_mask = not (is_paper_ssd_mode and gaussians.use_gpu_features)
     if is_paper_ssd_mode and gaussians.use_gpu_features:
@@ -1673,6 +2071,17 @@ def clm_offload_train_one_batch(
         if should_log_paper_sets:
             _log_paper_order_calculation_skip(iteration=iteration, log_file=log_file)
     else:
+        with tide_range("tide.cpu.order.camera"):
+            order_result = order_calculation(
+                filters,
+                batched_cameras,
+                total_n_gaussians,
+                bsz,
+                perm_generator,
+                args,
+                build_legacy_update_lists=build_legacy_update_lists,
+                build_visibility_mask=build_visibility_mask,
+            )
         (
             finish_indices_filters,
             batched_cameras,
@@ -1683,21 +2092,10 @@ def clm_offload_train_one_batch(
             cnt_d,
             cnt_g,
             visibility_mask,
-        ) = order_calculation(
-            filters,
-            batched_cameras,
-            total_n_gaussians,
-            bsz,
-            perm_generator,
-            args,
-            build_legacy_update_lists=build_legacy_update_lists,
-            build_visibility_mask=build_visibility_mask,
-        )
+        ) = order_result
     # cnt_h: count of parameters to HOST (load from CPU)
     # cnt_d: count of parameters to DUPLICATE (retain from previous)
     # cnt_g: count of parameters to GARBAGE (offload to CPU)
-    torch.cuda.nvtx.range_pop()
-    
     # ========================================================================
     # Reorder filters_local to match reordered filters.
     # ========================================================================
@@ -1722,8 +2120,6 @@ def clm_offload_train_one_batch(
     # - GPU Compute Stream: Forward/Backward on current batch
     # - GPU Prefetch Stream: Load next batch's data in background
     if storage_adapter is not None and training_schedule is not None and use_fast_ram_ssd_path:
-        torch.cuda.nvtx.range_push("N+1 Prefetch: Start async load")
-
         try:
             if use_fast_ram_ssd_path:
                 next_camera_ids, next_visible_blocks = get_next_iteration_blocks(
@@ -1742,14 +2138,15 @@ def clm_offload_train_one_batch(
                     )
 
                     active_block_reader = getattr(gaussians, '_block_reader', None)
-                    double_buffer.start_prefetch(
-                        iteration=iteration + bsz,
-                        visible_block_ids=next_visible_blocks,
-                        filters_global=filters,
-                        ram_cache={},
-                        unified_params=gaussians._unified_params if active_block_reader is None else None,
-                        block_reader=active_block_reader,
-                    )
+                    with tide_range("tide.io.ssd.read.submit"):
+                        double_buffer.start_prefetch(
+                            iteration=iteration + bsz,
+                            visible_block_ids=next_visible_blocks,
+                            filters_global=filters,
+                            ram_cache={},
+                            unified_params=gaussians._unified_params if active_block_reader is None else None,
+                            block_reader=active_block_reader,
+                        )
 
                     if iteration % 500 == 0:
                         log_file.write(f"[N+1 PREFETCH] Started async prefetch for iter {iteration + bsz}\n")
@@ -1757,8 +2154,6 @@ def clm_offload_train_one_batch(
                         log_file.write(f"  Next blocks: {len(next_visible_blocks)} blocks\n")
         except Exception as e:
             log_file.write(f"[N+1 PREFETCH] Warning: Prefetch failed: {e}\n")
-
-        torch.cuda.nvtx.range_pop()
 
     # ============================================================================
     # STAGE 2: MICRO-BATCH SIGNAL INITIALIZATION
@@ -1795,8 +2190,12 @@ def clm_offload_train_one_batch(
         is_paper_ssd_mode and gaussians.use_gpu_features and use_local_filters and filters_local is not None
     )
     sparse_grad_local_ids = None
+    trusted_sparse_grad_local_ids = None
     sparse_grad_components = None
     sparse_visibility_indices = None
+    # Per-camera tile survivors live for this batch only.  They are the common
+    # source for forward participation and, in apply mode, optimizer rows.
+    tile_filters_local: List[torch.Tensor] = []
 
     if use_sparse_gpu_grad_accum:
         with torch.cuda.stream(comm_stream), torch.no_grad():
@@ -1813,6 +2212,9 @@ def clm_offload_train_one_batch(
                 context=f"sparse_grad_accum_iter_{iteration}",
             )
             sparse_visibility_indices = local_to_global[sparse_grad_local_ids].cpu()
+            trusted_sparse_grad_local_ids = TrustedSparseLocalIds.from_sorted_unique(
+                sparse_grad_local_ids, gaussians.gpu_working_set_manager,
+            )
             sparse_grad_components = {
                 'xyz': torch.zeros((touched_count, 3), device='cuda'),
                 'opacity': torch.zeros((touched_count, 1), device='cuda'),
@@ -1835,8 +2237,26 @@ def clm_offload_train_one_batch(
             gaussians._features_dc.grad = torch.zeros_like(gaussians._features_dc)
             gaussians._features_rest.grad = torch.zeros_like(gaussians._features_rest)
 
+    grad_stats_row_count = (
+        int(sparse_grad_local_ids.numel())
+        if use_sparse_gpu_grad_accum
+        else int(gaussians._xyz.shape[0])
+    )
+    projection_cull_survivor_mask = None
+    tile_survivor_mask = None
+    tile_mask_counts = None
+    if grad_zero_sample_due:
+        projection_cull_survivor_mask = torch.zeros(
+            (grad_stats_row_count,), dtype=torch.bool, device=gaussians._xyz.device
+        )
+        tile_survivor_mask = torch.zeros_like(projection_cull_survivor_mask)
+        tile_mask_counts = torch.zeros(
+            (5,), dtype=torch.long, device=gaussians._xyz.device
+        )
+
     # Stream management: default_stream for compute, comm_stream for CPU<->GPU transfers
     default_stream = torch.cuda.current_stream()
+
 
     # Training loop variables
     num_micro_batches = len(batched_cameras)
@@ -1867,12 +2287,10 @@ def clm_offload_train_one_batch(
         shs_grad_init_event.record(comm_stream)
 
     # ============================================================================
-    _ts('stage2_3_culling_done')
 
     # STAGE 4: MAIN MICRO-BATCH TRAINING LOOP
     # ============================================================================
     for micro_idx in range(num_micro_batches):
-        torch.cuda.nvtx.range_push("micro_batch_idx: " + str(micro_idx))
         
         # ====================================================================
         # Use correct filter indices based on mode.
@@ -1901,9 +2319,10 @@ def clm_offload_train_one_batch(
             # Keep the archived optimizer signal index in sync.
             if signal_tensor_pinned is not None:
                 clm_kernels.set_signal(signal_tensor_pinned, microbatch_idx, 1)
+
+            tile_filters_local.append(this_filter_local[:0])
             
             microbatch_idx += 1  # Increment even when skipping
-            torch.cuda.nvtx.range_pop()  # Close micro_batch_idx range
             continue
 
         # ------------------------------------------------------------------------
@@ -1915,16 +2334,14 @@ def clm_offload_train_one_batch(
             # ====================================================================
             if gaussians.use_gpu_features:
                 # SSD-backed path: index SH features from the GPU working set.
-                torch.cuda.nvtx.range_push("gpu_mode_sh_indexing")
-                
                 with torch.no_grad():
                     # Directly gather SH features from GPU tensors
                     # CRITICAL: Use this_filter_local for GPU working set indexing!
-                    shs_dc = gaussians._features_dc[this_filter_local]  # (K, 3)
-                    shs_rest = gaussians._features_rest[this_filter_local]  # (K, 45)
-                    
-                    # Concatenate into single tensor
-                    shs = torch.cat([shs_dc, shs_rest], dim=1)  # (K, 48)
+                    with tide_range("tide.gpu.forward.sh_prepare"):
+                        shs_dc = gaussians._features_dc[this_filter_local]  # (K, 3)
+                        shs_rest = gaussians._features_rest[this_filter_local]  # (K, 45)
+                        # Concatenate into single tensor
+                        shs = torch.cat([shs_dc, shs_rest], dim=1)  # (K, 48)
                     shs.requires_grad_(True)
 
                     if is_paper_ssd_mode:
@@ -1946,8 +2363,6 @@ def clm_offload_train_one_batch(
                     else:
                         log_file.write(f"[GPU RESIDENT] Iter {iteration}: Indexed {this_filter_len} SH features directly from GPU\n")
                 
-                torch.cuda.nvtx.range_pop()
-            
             # ====================================================================
             # Archived split-feature path: use CPU→GPU SH transfer with retention.
             # ====================================================================
@@ -1955,8 +2370,6 @@ def clm_offload_train_one_batch(
                 gaussians.block_cache_state["last_filter"] is not None):
 
                 # WARM START: Reuse cached SH from previous batch's last micro-batch
-                torch.cuda.nvtx.range_push("inter_batch_hotspot_retention")
-
                 with torch.cuda.stream(comm_stream), torch.no_grad():
                     last_shs = gaussians.block_cache_state["last_shs"]  # SH from previous batch (GPU)
                     last_filter = gaussians.block_cache_state["last_filter"]  # Indices from previous batch
@@ -2037,19 +2450,20 @@ def clm_offload_train_one_batch(
                     del bit_d, last_bit_interbatch, this_bit_interbatch
 
                     # Use the archived retention kernel for mixed GPU/CPU SH sources.
-                    send_shs2gpu_stream_retention(
-                        shs,                            # Output: SH for current batch
-                        gaussians._parameters,          # Input: SH on host (CPU)
-                        last_shs,                       # Input: SH retained from previous batch (GPU)
-                        host_indices_to_param,          # Category H: param → current mapping
-                        rtnt_indices_to_param,          # Category D: previous → current mapping
-                        param_indices_from_host,        # Category H: indices for CPU load
-                        param_indices_from_rtnt,        # Category D: indices for GPU retention
-                        grid_size,
-                        block_size,
-                        grid_size_D,
-                        block_size_D,
-                    )
+                    with tide_range("tide.gpu.forward.sh_prepare"):
+                        send_shs2gpu_stream_retention(
+                            shs,                            # Output: SH for current batch
+                            gaussians._parameters,          # Input: SH on host (CPU)
+                            last_shs,                       # Input: SH retained from previous batch (GPU)
+                            host_indices_to_param,          # Category H: param → current mapping
+                            rtnt_indices_to_param,          # Category D: previous → current mapping
+                            param_indices_from_host,        # Category H: indices for CPU load
+                            param_indices_from_rtnt,         # Category D: indices for GPU retention
+                            grid_size,
+                            block_size,
+                            grid_size_D,
+                            block_size_D,
+                        )
 
                     shs_retents[micro_idx] = shs.detach()
                     cpu2gpu_event = torch.cuda.Event(enable_timing=True)
@@ -2062,8 +2476,6 @@ def clm_offload_train_one_batch(
                         f"[ARCHIVED SH CACHE] Iter {iteration}: Reused {cnt_d_interbatch}/{this_filter_len} "
                         f"({hit_rate*100:.1f}%), Loaded {cnt_h_interbatch} from CPU\n"
                     )
-
-                torch.cuda.nvtx.range_pop()
 
             else:
                 # Archived split-feature cold start: no retained SH data is available.
@@ -2245,33 +2657,35 @@ def clm_offload_train_one_batch(
         # ------------------------------------------------------------------------
         # 4.3: Forward pass - Render image with filtered gaussian parameters
         # ------------------------------------------------------------------------
-        torch.cuda.nvtx.range_push("forward_pass")
-        torch.cuda.nvtx.range_push("prepare filtered parameters")
-
+        legacy_forward_range = _legacy_cuda_range(
+            "gsplat_forward_ms",
+            name="gaussian_cull_forward",
+            detail="legacy_parameter_gather_render_and_loss",
+        )
         # ====================================================================
         # Gather filtered parameters from the compact GPU working set. Local
         # indices address resident tensors; global indices address the full model.
         # Clones create independent tensors whose gradients are scattered back.
-        filtered_xyz_gpu = gaussians._xyz[this_filter_local].clone().requires_grad_(True)
-        _filtered_opacity_gpu = gaussians._opacity[this_filter_local].clone().requires_grad_(True)
-        _filtered_scaling_gpu = gaussians._scaling[this_filter_local].clone().requires_grad_(True)
-        _filtered_rotation_gpu = gaussians._rotation[this_filter_local].clone().requires_grad_(True)
-        
-        # Retain gradients for cloned non-leaf tensors until scatter-back.
-        filtered_xyz_gpu.retain_grad() # retain_grad(): 虽然不是leaf node，但反向传播结束后, 不要销毁它的梯度，把它留在显存中等待使用
-        _filtered_opacity_gpu.retain_grad()
-        _filtered_scaling_gpu.retain_grad()
-        _filtered_rotation_gpu.retain_grad()
-        # Apply activation functions to constrain parameter ranges
-        filtered_opacity_gpu = gaussians.opacity_activation(_filtered_opacity_gpu)
-        filtered_scaling_gpu = gaussians.scaling_activation(_filtered_scaling_gpu)
-        filtered_rotation_gpu = gaussians.rotation_activation(_filtered_rotation_gpu)
-        
-        torch.cuda.nvtx.range_pop()
+        with tide_range("tide.gpu.forward.prepare"):
+            filtered_xyz_gpu = gaussians._xyz[this_filter_local].clone().requires_grad_(True)
+            _filtered_opacity_gpu = gaussians._opacity[this_filter_local].clone().requires_grad_(True)
+            _filtered_scaling_gpu = gaussians._scaling[this_filter_local].clone().requires_grad_(True)
+            _filtered_rotation_gpu = gaussians._rotation[this_filter_local].clone().requires_grad_(True)
+
+            # Retain gradients for cloned non-leaf tensors until scatter-back.
+            filtered_xyz_gpu.retain_grad() # Keep this non-leaf tensor's gradient after backpropagation for scatter-back.
+            _filtered_opacity_gpu.retain_grad()
+            _filtered_scaling_gpu.retain_grad()
+            _filtered_rotation_gpu.retain_grad()
+            # Apply activation functions to constrain parameter ranges
+            filtered_opacity_gpu = gaussians.opacity_activation(_filtered_opacity_gpu)
+            filtered_scaling_gpu = gaussians.scaling_activation(_filtered_scaling_gpu)
+            filtered_rotation_gpu = gaussians.rotation_activation(_filtered_rotation_gpu)
 
         # Wait for SH coefficients. In the GPU-resident path this event has
         # already been recorded after direct GPU indexing.
-        cpu2gpu_event.wait(default_stream)
+        with tide_range("tide.wait.gpu_transfer"):
+            cpu2gpu_event.wait(default_stream)
         
         # ====================================================================
         # Handle SH gradient tracking based on mode.
@@ -2291,6 +2705,7 @@ def clm_offload_train_one_batch(
             batched_radiis,
             batched_colors_detached,
             dirs,
+            tile_meta,
         ) = pipeline_forward_one_step_shs_inplace(
             filtered_opacity_gpu,
             filtered_scaling_gpu,
@@ -2305,17 +2720,41 @@ def clm_offload_train_one_batch(
             use_autograd_for_sh=gaussians.use_gpu_features,  # Enable autograd in GPU mode
         )
 
-        # Compute loss
-        loss = torch_compiled_loss(
-            rendered_image, batched_cameras[micro_idx].original_image
+        camera_tile_keep = tile_meta["keep_mask"].reshape(-1).to(torch.bool)
+        if camera_tile_keep.numel() != this_filter_local.numel():
+            raise RuntimeError(
+                "Tile mask row count does not match the camera projection filter: "
+                f"mask={camera_tile_keep.numel()}, filter={this_filter_local.numel()}"
+            )
+        tile_filters_local.append(
+            this_filter_local[camera_tile_keep]
+            if tile_contribution_mode == "apply"
+            else this_filter_local
         )
-        torch.cuda.nvtx.range_pop()
+
+        if grad_zero_sample_due:
+            stats_positions = (
+                torch.searchsorted(sparse_grad_local_ids, this_filter_local)
+                if use_sparse_gpu_grad_accum
+                else this_filter_local
+            )
+            camera_projection_keep = tile_meta["projection_mask"].reshape(-1)
+            projection_cull_survivor_mask[
+                stats_positions[camera_projection_keep]
+            ] = True
+            tile_survivor_mask[stats_positions[camera_tile_keep]] = True
+            tile_mask_counts.add_(tile_meta["counts"])
+
+        # Compute loss
+        with tide_range("tide.gpu.forward.loss"):
+            loss = torch_compiled_loss(
+                rendered_image, batched_cameras[micro_idx].original_image
+            )
+        _legacy_cuda_range_end(legacy_forward_range)
 
         # ------------------------------------------------------------------------
         # 4.4: Backward pass - Compute gradients
         # ------------------------------------------------------------------------
-        torch.cuda.nvtx.range_push("backward_pass")
-        
         # ====================================================================
         # Optional first-iteration gradient sanity log.
         # ====================================================================
@@ -2336,12 +2775,18 @@ def clm_offload_train_one_batch(
         # ====================================================================
         # SSD-backed path: one backward is enough; autograd handles gradients.
         # Archived split-feature path: two backward phases handle CPU SH features.
-        if gaussians.use_gpu_features:
-            # SSD-backed path: simple single backward; autograd handles all gradients.
-            loss.backward()
-        else:
-            # Archived split-feature path: two-step backward for CPU features.
-            loss.backward(retain_graph=True)
+        legacy_backward_range = _legacy_cuda_range(
+            "backward_ms",
+            name="backward",
+            detail="legacy_loss_backward_and_gradient_scatter",
+        )
+        with tide_range("tide.gpu.backward"):
+            if gaussians.use_gpu_features:
+                # SSD-backed path: simple single backward; autograd handles all gradients.
+                loss.backward()
+            else:
+                # Archived split-feature path: two-step backward for CPU features.
+                loss.backward(retain_graph=True)
 
         # ====================================================================
         # Optional first-iteration gradient sanity log.
@@ -2365,7 +2810,8 @@ def clm_offload_train_one_batch(
         if not gaussians.use_gpu_features:
             # Archived split-feature path: manual backward for spherical harmonics.
             # Wait for shs_grad buffer to be ready
-            shs_grad_init_event.wait(default_stream)
+            with tide_range("tide.wait.gpu_gradient"):
+                shs_grad_init_event.wait(default_stream)
 
             # Manual backward for spherical harmonics (custom gradient computation)
             v_dirs = spherical_harmonics_bwd_inplace(
@@ -2399,14 +2845,10 @@ def clm_offload_train_one_batch(
                 if filtered_xyz_gpu.grad is not None:
                     log_file.write(f"  filtered_xyz_gpu.grad.sum(): {filtered_xyz_gpu.grad.sum().item()}\n")
         
-        torch.cuda.nvtx.range_pop()
-
         # ------------------------------------------------------------------------
         # 4.5: Accumulate gradients back to full parameter tensors
         # ------------------------------------------------------------------------
-        with torch.no_grad():
-            torch.cuda.nvtx.range_push("scatter gpu grads back to origin")
-            
+        with torch.no_grad(), tide_range("tide.gpu.backward.scatter"):
             # ================================================================
             # Optional first-iteration scatter sanity log.
             # ================================================================
@@ -2501,8 +2943,6 @@ def clm_offload_train_one_batch(
                         index=this_filter_local.reshape(-1, 1).expand(-1, 45),
                     )
 
-            torch.cuda.nvtx.range_pop()
-
         # Cleanup temporary tensors
         del rendered_image, batched_colors_detached, dirs
         if not gaussians.use_gpu_features:
@@ -2519,6 +2959,8 @@ def clm_offload_train_one_batch(
 
         losses.append(loss.detach())
         del loss
+
+        _legacy_cuda_range_end(legacy_backward_range)
 
         # Mark completion of GPU computation for this micro-batch
         gpu2cpu_event = torch.cuda.Event(enable_timing=True)
@@ -2549,7 +2991,7 @@ def clm_offload_train_one_batch(
                     gaussians.block_cache_state["last_filter"] = None
                     gaussians.block_cache_state["last_retention_vec"] = None
 
-                    if iteration == 1 or _perf_log:
+                    if iteration == 1 or log_working_set:
                         log_file = utils.get_log_file()
                         _log_paper_interbatch_sh_cache_disabled(
                             iteration=iteration,
@@ -2594,7 +3036,8 @@ def clm_offload_train_one_batch(
                     del idx_g, bit_g
 
                     # Wait for backward pass to complete
-                    gpu2cpu_event.wait(comm_stream)
+                    with tide_range("tide.wait.gpu_writeback"):
+                        gpu2cpu_event.wait(comm_stream)
                     shs_retents[micro_idx] = None
                     shs_grad_next = torch.zeros_like(shs_next, device="cuda")
 
@@ -2626,7 +3069,8 @@ def clm_offload_train_one_batch(
                 # ====================================================================
                 # Final micro-batch: offload all gradients to CPU AND save cache state
                 with torch.cuda.stream(comm_stream), torch.no_grad():
-                    gpu2cpu_event.wait(comm_stream)
+                    with tide_range("tide.wait.gpu_writeback"):
+                        gpu2cpu_event.wait(comm_stream)
 
                     send_shs2cpu_grad_buffer_stream(
                         shs_grad,
@@ -2665,8 +3109,6 @@ def clm_offload_train_one_batch(
         # No need to sync to RAM's parameters_grad_buffer in SSD-backed mode.
         # Gradient sync has been REMOVED - it was redundant
         
-        torch.cuda.nvtx.range_pop()
-
         # ------------------------------------------------------------------------
         # 4.7: Update densification statistics (for adaptive gaussian control)
         # ------------------------------------------------------------------------
@@ -2685,28 +3127,102 @@ def clm_offload_train_one_batch(
 
         # Update visibility mask for sparse Adam optimizer (tracks which parameters received gradients)
         if args.sparse_adam and visibility_mask is not None:
-            torch.cuda.nvtx.range_push("update visibility")
-            src = torch.ones(
-                (len(filters[micro_idx]),), dtype=torch.bool, device="cuda"
-            )
-            visibility_mask.scatter_(dim=0, index=filters[micro_idx], src=src)
-            torch.cuda.nvtx.range_pop()
+            with tide_range("tide.gpu.backward.visibility"):
+                visibility_indices = filters[micro_idx]
+                if tile_contribution_mode == "apply":
+                    visibility_indices = visibility_indices[
+                        tile_meta["keep_mask"].reshape(-1)
+                    ]
+                src = torch.ones(
+                    (len(visibility_indices),), dtype=torch.bool, device="cuda"
+                )
+                visibility_mask.scatter_(dim=0, index=visibility_indices, src=src)
 
-    _ts('stage4_train_done')
 
     # ============================================================================
     # STAGE 5: POST-TRAINING OPTIMIZATION & CLEANUP
     # ============================================================================
-    _ts('stage5_optim_start')
 
     optimizer_updated_global_indices = None
     optimizer_updated_block_ids = None
+    optimizer_step_stats = {}
 
     assert microbatch_idx == bsz, f"microbatch_idx should be equal to bsz. Got {microbatch_idx} vs {bsz}"
+
+    if grad_zero_sample_due:
+        if not use_sparse_gpu_grad_accum:
+            raise RuntimeError(
+                "Single-rank gradient sparsity profiling requires sparse GPU accumulation"
+            )
+        owner_grad_components = sparse_grad_components
+        if tile_contribution_mode == "off":
+            tile_survivor_mask.copy_(projection_cull_survivor_mask)
+        grad_profile = collect_gradient_sparsity(
+            owner_grad_components,
+            projection_cull_survivor_mask,
+            tile_survivor_mask,
+            active_sh_degree=int(gaussians.active_sh_degree),
+            tile_mode=tile_contribution_mode,
+            tile_counts=tile_mask_counts,
+            near_zero_threshold=legacy_metrics_writer.grad_near_zero_threshold,
+            sample_rows=legacy_metrics_writer.grad_sample_rows,
+            chunk_rows=legacy_metrics_writer.grad_stats_chunk_rows,
+        )
+        grad_zero_record, grad_sample_record = build_gradient_sparsity_records(
+            grad_profile,
+            GRAD_METRIC_VALUE_FIELDS,
+            sparse_grad_local_ids,
+            tile_survivor_mask,
+            iteration=iteration,
+            optimizer_step=optimizer_step,
+            active_sh_degree=int(gaussians.active_sh_degree),
+            near_zero_threshold=legacy_metrics_writer.grad_near_zero_threshold,
+            tile_mode=tile_contribution_mode,
+            tile_alpha_threshold=tile_alpha_threshold,
+        )
+        legacy_metrics_writer.write_grad_zero(grad_zero_record)
+        legacy_metrics_writer.write_grad_sample(grad_sample_record)
 
     # ------------------------------------------------------------------------
     # 5.1: Optimizer step (mode-dependent)
     # ------------------------------------------------------------------------
+    optimizer_sparse_grad_local_ids = sparse_grad_local_ids
+    trusted_optimizer_ids = trusted_sparse_grad_local_ids
+    optimizer_sparse_grad_components = sparse_grad_components
+    optimizer_sparse_visibility_indices = sparse_visibility_indices
+    if (
+        tile_contribution_mode == "apply"
+        and use_sparse_gpu_grad_accum
+        and sparse_grad_local_ids is not None
+        and sparse_grad_components is not None
+    ):
+        (
+            optimizer_sparse_grad_local_ids,
+            optimizer_sparse_grad_components,
+        ) = _apply_tile_grad_filter(
+            projection_local_ids=sparse_grad_local_ids,
+            projection_grad_components=sparse_grad_components,
+            per_camera_tile_local_ids=tile_filters_local,
+        )
+        local_to_global = ensure_local_to_global_mapping(
+            gaussians,
+            total_n_gaussians,
+            log_file=log_file,
+            context=f"tile_mask_optimizer_rows_iter_{iteration}",
+        )
+        optimizer_sparse_visibility_indices = local_to_global[
+            optimizer_sparse_grad_local_ids
+        ].cpu()
+        trusted_optimizer_ids = TrustedSparseLocalIds.from_sorted_unique(
+            optimizer_sparse_grad_local_ids, gaussians.gpu_working_set_manager,
+        )
+        _write_paper_phase1_log(
+            f"[TILE MASK] Iter {iteration}: optimizer rows "
+            f"{optimizer_sparse_grad_local_ids.numel()}/"
+            f"{sparse_grad_local_ids.numel()} projection-union rows\n",
+            log_file=log_file,
+        )
+
     if not gaussians.use_gpu_features:
         raise RuntimeError("Pure SSD release path requires GPU working-set features.")
 
@@ -2718,22 +3234,36 @@ def clm_offload_train_one_batch(
             raise RuntimeError("Pure SSD release path requires --ssd_execution_mode paper.")
         if paper_optimizer_backend != 'gpu_resident':
             raise RuntimeError(
-                "Paper SSD release path only supports GPUResidentAdam. "
+                "Paper SSD release path only supports a GPU-resident optimizer. "
                 "Set --paper_optimizer_backend gpu_resident."
             )
-        optimizer_step_stats = _run_gpu_resident_adam_step(
-            gaussians=gaussians,
-            args=args,
-            iteration=iteration,
-            total_n_gaussians=total_n_gaussians,
-            sparse_visibility_indices=sparse_visibility_indices,
-            sparse_grad_local_ids=sparse_grad_local_ids,
-            sparse_grad_components=sparse_grad_components,
-            get_gpu_resident_optimizer_fn=get_gpu_resident_optimizer,
-            ensure_local_to_global_mapping_fn=ensure_local_to_global_mapping,
-            log_prefix="[PAPER SSD MODE]",
-            log_file=log_file,
+        legacy_optimizer_range = _legacy_cuda_range(
+            "optimizer_ms",
+            name="adam",
+            detail=(
+                "legacy_gpu_resident_adam"
+            ),
         )
+        # runtime receives a credential only after global visibility was computed.
+        # Preserve the generation captured by the sorted-ID producer above.
+        if optimizer_sparse_visibility_indices is None:
+            trusted_optimizer_ids = optimizer_sparse_grad_local_ids
+        with tide_range("tide.gpu.optimizer"):
+            optimizer_step_stats = _run_gpu_resident_adam_step(
+                gaussians=gaussians,
+                args=args,
+                iteration=iteration,
+                total_n_gaussians=total_n_gaussians,
+                sparse_visibility_indices=optimizer_sparse_visibility_indices,
+                sparse_grad_local_ids=trusted_optimizer_ids,
+                sparse_grad_components=optimizer_sparse_grad_components,
+                optimizer_step=optimizer_step,
+                get_gpu_resident_optimizer_fn=get_gpu_resident_optimizer,
+                ensure_local_to_global_mapping_fn=ensure_local_to_global_mapping,
+                log_prefix="[PAPER SSD MODE]",
+                log_file=log_file,
+            )
+        _legacy_cuda_range_end(legacy_optimizer_range)
         optimizer_updated_block_ids = optimizer_step_stats.get("updated_block_ids")
     else:
             # ================================================================
@@ -2764,7 +3294,6 @@ def clm_offload_train_one_batch(
             # ================================================================
             # Non-SSD GPU working-set writeback to RAM cache.
             # ================================================================
-            torch.cuda.nvtx.range_push("Writeback: GPU → RAM")
             log_file.write(f"[GPU Working Set] Writing back updated parameters to RAM cache\n")
             
             # Prepare geometry cache references (will be updated in-place)
@@ -2776,16 +3305,15 @@ def clm_offload_train_one_batch(
             }
             
             # Writeback all parameters to RAM
-            gaussians.gpu_working_set_manager.update_ram_cache(
-                geometry_cache=geometry_cache,
-                sh_cache=gaussians.parameters_buffer
-            )
+            with tide_range("tide.gpu.writeback.ram"):
+                gaussians.gpu_working_set_manager.update_ram_cache(
+                    geometry_cache=geometry_cache,
+                    sh_cache=gaussians.parameters_buffer
+                )
             
             log_file.write(f"[GPU Working Set] RAM cache updated successfully\n")
-            torch.cuda.nvtx.range_pop()
 
     utils.memory_report("after optimizer step")
-    _ts('stage5_optim_done')
 
     # ============================================================================
     # [GPU WORKING SET] Update RAM cache and cleanup
@@ -2850,10 +3378,9 @@ def clm_offload_train_one_batch(
     
     if storage_adapter is not None and (not is_ssd_offload_mode or is_paper_ssd_mode):
         with torch.no_grad():
-            torch.cuda.nvtx.range_push("SSD: writeback updated blocks")
 
             if is_paper_ssd_mode:
-                with torch.cuda.nvtx.range("Tide writeback: updated block selection"):
+                with tide_range("tide.cpu.writeback.plan"):
                     updated_block_ids = _collect_paper_updated_block_ids(
                         iteration=iteration,
                         optimizer_updated_block_ids=optimizer_updated_block_ids,
@@ -2871,10 +3398,13 @@ def clm_offload_train_one_batch(
                     block_size=args.gaussian_block_size,
                     device='cuda',
                 )
-                with torch.cuda.nvtx.range("Tide writeback: mark dirty blocks"):
-                    double_buffer.mark_dirty_blocks(updated_block_ids)
+                with tide_range("tide.cpu.writeback.mark_dirty"):
+                    double_buffer.mark_dirty_blocks(
+                        updated_block_ids,
+                        iteration=iteration,
+                    )
 
-                with torch.cuda.nvtx.range("Tide writeback: stage block bounds"):
+                with tide_range("tide.cpu.bounds.submit"):
                     pending_bounds = gaussians.gpu_working_set_manager.stage_block_bounds(
                         updated_block_ids
                     )
@@ -2896,9 +3426,37 @@ def clm_offload_train_one_batch(
             if is_paper_ssd_mode:
                 if paper_plan_future is None:
                     raise RuntimeError("Tide resident plan was not submitted")
-                with torch.cuda.nvtx.range("Tide writeback: await resident plan"):
+                with tide_range("tide.wait.plan"):
                     paper_plan_result = paper_plan_future.result()
-                with torch.cuda.nvtx.range("Tide writeback: publish resident plan"):
+                legacy_next_plan_metrics = dict(
+                    paper_plan_result.get("next_plan_metrics", {}) or {}
+                )
+                if legacy_metrics_writer is not None:
+                    target_iteration = legacy_next_plan_metrics.get(
+                        "next_plan_target_iteration"
+                    )
+                    next_plan_timeline = dict(
+                        paper_plan_result.get("next_plan_timeline", {}) or {}
+                    )
+                    for timeline_key, timeline_name in (
+                        ("cull", "next_plan_block_cull"),
+                        ("select", "next_plan_select"),
+                        ("hint_submit", "next_plan_hint_submit"),
+                        ("buffer_submit", "next_plan_buffer_submit"),
+                    ):
+                        interval = next_plan_timeline.get(timeline_key)
+                        if interval is None:
+                            continue
+                        legacy_metrics_writer.write_timeline_event(
+                            name=timeline_name,
+                            lane="cpu_background",
+                            start_ns=int(interval[0]),
+                            end_ns=int(interval[1]),
+                            iteration=iteration,
+                            target_iteration=target_iteration,
+                            timing_source="host_monotonic",
+                        )
+                with tide_range("tide.cpu.plan.consume"):
                     paper_block_sets = paper_plan_result["block_sets"]
                     gaussians._paper_expected_resident_blocks = list(
                         paper_block_sets['next_resident_blocks']
@@ -2952,9 +3510,9 @@ def clm_offload_train_one_batch(
 
                 keep_resident_blocks = list(paper_block_sets['keep_resident_blocks']) if paper_block_sets is not None else []
                 evicted_blocks = list(paper_block_sets['evict_blocks']) if paper_block_sets is not None else []
-                with torch.cuda.nvtx.range("Tide writeback: dirty eviction selection"):
+                with tide_range("tide.cpu.writeback.plan"):
                     writeback_block_ids = double_buffer.dirty_blocks_for_eviction(evicted_blocks)
-                with torch.cuda.nvtx.range("Tide writeback: stage eviction payload"):
+                with tide_range("tide.cpu.writeback.orchestrate"):
                     staged_writeback_blocks, ready_omega, copied_omega, candidate_blocks = _apply_paper_writeback_payload(
                         storage_adapter=storage_adapter,
                         args=args,
@@ -3104,27 +3662,24 @@ def clm_offload_train_one_batch(
                 )
                 log_file.write(writeback_message)
 
-            torch.cuda.nvtx.range_pop()
 
-    with torch.cuda.nvtx.range("Tide engine tail: retain working set"):
+    with tide_range("tide.gpu.materialize"):
         if defer_gpu_working_set_clear and hasattr(gaussians, 'gpu_working_set_manager'):
             gaussians.gpu_working_set_manager.prepare_for_retention()
             if is_paper_ssd_mode:
                 _log_paper_working_set_retained(log_file=log_file)
 
-    _ts('stage5_writeback_done')
     # ------------------------------------------------------------------------
     # 5.3: Final synchronization and return
     # ------------------------------------------------------------------------
     if not is_paper_ssd_mode:
         torch.cuda.synchronize()
-    _ts('stage5_sync_done')
     
     # ============================================================================
     # [MEMORY CLEANUP] Periodic cleanup to prevent memory accumulation
     # ============================================================================
     # Clear intermediate variables to help garbage collection
-    with torch.cuda.nvtx.range("Tide engine tail: memory maintenance"):
+    with tide_range("tide.cpu.memory.cleanup"):
         if iteration % 100 == 0:
             # Force Python garbage collection periodically
             gc.collect()
@@ -3134,11 +3689,140 @@ def clm_offload_train_one_batch(
                 gpu_mem_percent = torch.cuda.memory_allocated() / torch.cuda.max_memory_allocated() if torch.cuda.max_memory_allocated() > 0 else 0
                 if gpu_mem_percent > 0.9:
                     torch.cuda.empty_cache()
-    
+
+    # Keep legacy metrics in the same files and units as gaussian_sharded.
+    # Event timings are queued and resolved later, so this block never inserts
+    # a per-batch CUDA synchronization into the paper pipeline.
+    if legacy_metrics_writer is not None and legacy_metrics_collector is not None:
+        legacy_cache_after = storage_adapter.cache.get_stats()
+
+        def _legacy_cache_delta(name):
+            return float(legacy_cache_after.get(name, 0.0)) - float(
+                legacy_cache_before.get(name, 0.0)
+            )
+
+        h2d_events = legacy_retention_stats.get("h2d_events")
+        if h2d_events is not None:
+            legacy_gpu_ranges.setdefault("h2d_ms", []).append(
+                {
+                    "start": h2d_events[0],
+                    "end": h2d_events[1],
+                    "start_ns": legacy_retention_stats.get("h2d_submit_ns"),
+                    "name": "gaussian_materialize_h2d",
+                    "detail": "h2d_plus_gpu_unpack",
+                    "lane": "gpu",
+                }
+            )
+
+        current_loaded_blocks = list(
+            getattr(gaussians.gpu_working_set_manager, "loaded_blocks", []) or []
+        )
+        current_cull_output = int(
+            legacy_block_cull_metrics.get("block_cull_output_blocks", 0)
+        )
+        if current_cull_output == 0:
+            current_cull_output = sum(
+                len(blocks) for blocks in current_camera_blocks.values()
+            )
+
+        legacy_metrics_row = {
+            "iteration": iteration,
+            "optimizer_algorithm": optimizer_algorithm,
+            "optimizer_step": optimizer_step,
+            "local_cameras": bsz,
+            "global_active_blocks": len(visible_block_ids),
+            "global_resident_blocks": len(current_loaded_blocks),
+            "predicted_stream_in_blocks": 0,
+            "prediction_missing_blocks": 0,
+            "prediction_extra_blocks": 0,
+            "prediction_replanned": 0,
+            "prediction_repair_ms": 0.0,
+            "prediction_exact_plan_ms": 0.0,
+            "rank_active_blocks": len(visible_block_ids),
+            "rank_gradient_active_blocks": len(gradient_active_block_ids),
+            "rank_resident_blocks": len(current_loaded_blocks),
+            "cold_blocks": int(legacy_retention_stats.get("cold_count", 0)),
+            "retained_blocks": int(legacy_retention_stats.get("hotspot_count", 0)),
+            "gpu_slot_capacity_blocks": int(
+                legacy_retention_stats.get("gpu_slot_capacity_blocks", 0)
+            ),
+            "gpu_slot_growth_blocks": int(
+                legacy_retention_stats.get("gpu_slot_growth_blocks", 0)
+            ),
+            "owner_active_gaussians": grad_stats_row_count,
+            "collective_participation_gaussians": grad_stats_row_count,
+            "uses_zero_opacity_sentinel": 0,
+            "touched_gaussians": grad_stats_row_count,
+            "gradient_participation_rows": grad_stats_row_count,
+            "updated_blocks": int(
+                optimizer_step_stats.get("updated_blocks", 0)
+            ),
+            "optimizer_touched_rows": int(
+                optimizer_step_stats.get("touched_rows", 0)
+            ),
+            "optimizer_cold_rows": int(
+                optimizer_step_stats.get("cold_rows", 0)
+            ),
+            "clipped_values": int(
+                optimizer_step_stats.get("clipped_values", 0)
+            ),
+            "block_cull_ms": legacy_block_cull_ms,
+            "block_cull_backend": str(
+                legacy_block_cull_metrics.get("block_cull_backend", "cpu")
+            ),
+            "block_cull_gpu_kernel_ms": float(
+                legacy_block_cull_metrics.get("block_cull_gpu_kernel_ms", 0.0)
+            ),
+            "block_cull_gpu_d2h_ms": float(
+                legacy_block_cull_metrics.get("block_cull_gpu_d2h_ms", 0.0)
+            ),
+            "block_cull_cache_hit_cameras": int(
+                legacy_block_cull_metrics.get("block_cull_cache_hit_cameras", 0)
+            ),
+            "block_cull_gpu_cameras": int(
+                legacy_block_cull_metrics.get("block_cull_gpu_cameras", 0)
+            ),
+            "block_cull_output_blocks": current_cull_output,
+            "ssd_urgent_read_ms": _legacy_cache_delta("urgent_storage_read_time") * 1000.0,
+            "prefetch_inflight_wait_ms": _legacy_cache_delta("inflight_wait_time") * 1000.0,
+            "cpu_materialize_ms": float(
+                legacy_retention_stats.get("cpu_materialize_ms", 0.0)
+            ),
+            "ssd_urgent_read_blocks": _legacy_cache_delta("urgent_storage_read_blocks"),
+            "ssd_urgent_read_bytes": _legacy_cache_delta("ssd_bytes_read_urgent"),
+            "h2d_bytes": int(legacy_retention_stats.get("h2d_bytes", 0)),
+            "h2d_ms": 0.0,
+            "gsplat_forward_ms": 0.0,
+            "gaussian_projection_cull_ms": 0.0,
+            "backward_ms": 0.0,
+            "optimizer_ms": 0.0,
+            "train_ms": 0.0,
+        }
+        legacy_io_events = storage_adapter.cache.drain_io_events()
+        for legacy_io_event in legacy_io_events:
+            if (
+                legacy_io_event.get("operation") == "ssd_read_urgent"
+                and legacy_io_event.get("target_iteration") is None
+            ):
+                # Events emitted before the foreground tag was introduced are
+                # necessarily foreground reads for this legacy batch.
+                legacy_io_event["target_iteration"] = iteration
+                legacy_io_event.setdefault("origin_iteration", iteration)
+            if (
+                legacy_io_event.get("operation")
+                in {"gpu_d2h", "cpu_cache_commit", "ssd_write_async", "ssd_write_sync"}
+                and legacy_io_event.get("origin_iteration") is None
+            ):
+                # Compatibility path for writeback jobs emitted before origin
+                # propagation was added.  New payloads carry this at source.
+                legacy_io_event["origin_iteration"] = iteration
+        legacy_metrics_writer.write_io_events(legacy_io_events)
+        legacy_metrics_collector.enqueue(legacy_metrics_row, legacy_gpu_ranges)
+
     # ============================================================================
     # [STATS] Log double buffer and prefetch statistics periodically
     # ============================================================================
-    with torch.cuda.nvtx.range("Tide engine tail: metrics and logging"):
+    with tide_range("tide.cpu.logging"):
         if iteration % 1000 == 0:
             global _double_buffer_gpu
             _log_double_buffer_stats(
@@ -3146,34 +3830,6 @@ def clm_offload_train_one_batch(
                 double_buffer=_double_buffer_gpu,
                 log_file=log_file,
             )
-
-        # [PERF PROFILE] Print stage timings
-        _ts('iter_end')
-        if _perf_log:
-            if is_paper_ssd_mode:
-                _log_paper_perf_profile(
-                    iteration=iteration,
-                    perf_times=_perf_t,
-                    log_file=log_file,
-                    storage_adapter=storage_adapter,
-                )
-            else:
-                def _dt(a, b):
-                    return (_perf_t.get(b, _perf_t['iter_start']) - _perf_t.get(a, _perf_t['iter_start'])) * 1000
-                perf_message = (
-                    f"[PERF] Iter {iteration}: "
-                    f"setup={_dt('iter_start','stage1_setup_done'):.0f}ms  "
-                    f"ssd_cull+load={_dt('stage1_setup_done','stage1_5_ssd_done'):.0f}ms  "
-                    f"gauss_cull={_dt('stage1_5_ssd_done','stage2_3_culling_done'):.0f}ms  "
-                    f"train={_dt('stage2_3_culling_done','stage4_train_done'):.0f}ms  "
-                    f"optim={_dt('stage5_optim_start','stage5_optim_done'):.0f}ms  "
-                    f"writeback={_dt('stage5_optim_done','stage5_writeback_done'):.0f}ms  "
-                    f"cuda_sync={_dt('stage5_writeback_done','stage5_sync_done'):.0f}ms  "
-                    f"cleanup={_dt('stage5_sync_done','iter_end'):.0f}ms  "
-                    f"TOTAL={_dt('iter_start','iter_end'):.0f}ms\n"
-                )
-                log_file.write(perf_message)
-            log_file.flush()
 
     return losses, ordered_cams, sparsity
 

@@ -13,10 +13,25 @@ from queue import Queue, Empty
 from typing import List, Dict, Optional, Callable
 import torch
 import numpy as np
-from fast_tsp import find_tour as fast_tsp_find_tour
+try:
+    from fast_tsp import find_tour as fast_tsp_find_tour
+except ImportError as error:
+    fast_tsp_find_tour = None
+    _fast_tsp_import_error = error
+else:
+    _fast_tsp_import_error = None
 
 from .tiered_cache_manager import TieredCacheManager
 from .gaussian_block import GaussianBlock, FrustumCuller
+from utils.tide_trace import tide_range
+
+
+def _require_fast_tsp():
+    if fast_tsp_find_tour is None:
+        raise ImportError(
+            "TSP camera scheduling requires fast_tsp; install fast_tsp to use this path."
+        ) from _fast_tsp_import_error
+    return fast_tsp_find_tour
 
 
 class AsyncPipeline:
@@ -127,14 +142,17 @@ class AsyncPipeline:
     def _future_prefetch_worker(self):
         while self.running:
             try:
-                iteration, future = self.future_prefetch_queue.get(timeout=0.1)
+                target_iteration, future = self.future_prefetch_queue.get(timeout=0.1)
             except Empty:
                 continue
 
             try:
                 if future:
                     t0 = time.time()
-                    loaded_count = self.cache.prefetch_future(future)
+                    loaded_count = self.cache.prefetch_future(
+                        future,
+                        target_iteration=target_iteration,
+                    )
                     t1 = time.time()
                     self.stats['future_prefetch_time'] += t1 - t0
                     self.stats['future_prefetch_jobs'] += 1
@@ -148,7 +166,8 @@ class AsyncPipeline:
         self,
         iteration: int,
         needed_blocks: List[int],
-        future_blocks: Optional[List[int]] = None
+        future_blocks: Optional[List[int]] = None,
+        future_target_iteration: Optional[int] = None,
     ):
         """
         Request prefetch of blocks (non-blocking).
@@ -158,31 +177,51 @@ class AsyncPipeline:
         current iteration's SSD->RAM fetch.
         """
         try:
-            self.urgent_prefetch_queue.put_nowait((iteration, needed_blocks))
+            try:
+                with tide_range("tide.io.ssd.read.submit"):
+                    self.urgent_prefetch_queue.put_nowait((iteration, needed_blocks))
+            except Exception:
+                # Queueing must remain functional when optional tracing is unavailable.
+                self.urgent_prefetch_queue.put_nowait((iteration, needed_blocks))
         except Exception:
             pass
 
         if future_blocks:
             try:
-                self.future_prefetch_queue.put_nowait((iteration, future_blocks))
+                target_iteration = (
+                    iteration
+                    if future_target_iteration is None
+                    else int(future_target_iteration)
+                )
+                try:
+                    with tide_range("tide.io.ssd.read.submit"):
+                        self.future_prefetch_queue.put_nowait(
+                            (target_iteration, future_blocks)
+                        )
+                except Exception:
+                    # Queueing must remain functional when optional tracing is unavailable.
+                    self.future_prefetch_queue.put_nowait(
+                        (target_iteration, future_blocks)
+                    )
             except Exception:
                 pass
 
     def wait_for_prefetch(self, iteration: int, timeout: float = 10.0) -> Dict[int, torch.Tensor]:
-        start_time = time.time()
-        self.stats['urgent_wait_calls'] += 1
+        with tide_range("tide.wait.prefetch"):
+            start_time = time.time()
+            self.stats['urgent_wait_calls'] += 1
 
-        while time.time() - start_time < timeout:
-            try:
-                iter_num, loaded_blocks, load_time = self.completed_queue.get(timeout=0.1)
-                if iter_num == iteration:
-                    self.stats['urgent_wait_time'] += time.time() - start_time
-                    return loaded_blocks
-            except Empty:
-                continue
+            while time.time() - start_time < timeout:
+                try:
+                    iter_num, loaded_blocks, load_time = self.completed_queue.get(timeout=0.1)
+                    if iter_num == iteration:
+                        self.stats['urgent_wait_time'] += time.time() - start_time
+                        return loaded_blocks
+                except Empty:
+                    continue
 
-        self.stats['urgent_wait_timeouts'] += 1
-        raise TimeoutError(f"Prefetch for iteration {iteration} timed out")
+            self.stats['urgent_wait_timeouts'] += 1
+            raise TimeoutError(f"Prefetch for iteration {iteration} timed out")
 
     def load_blocks_to_gpu(
         self,
@@ -463,7 +502,7 @@ class TSPScheduler:
         # Build hybrid distance matrix for clusters
         hybrid = self._hybrid_distance_matrix(centroids, mean_dirs)
         dist_matrix_int = self._to_int_distance_matrix(hybrid)
-        tour = fast_tsp_find_tour(dist_matrix_int)
+        tour = _require_fast_tsp()(dist_matrix_int)
 
         print(f"[TSP Schedule] Inter-Cluster TSP: {num_clusters} clusters, "
               f"solver=fast_tsp (2-opt + hybrid distance, λ={self.angular_weight:.4f})")
@@ -546,7 +585,7 @@ class TSPScheduler:
                 
                 if n >= 3:
                     # fast_tsp needs ≥3 nodes for meaningful 2-opt improvement
-                    intra_tsp_tour = fast_tsp_find_tour(dist_matrix_int)
+                    intra_tsp_tour = _require_fast_tsp()(dist_matrix_int)
                 else:
                     # 2 cameras: trivial ordering
                     intra_tsp_tour = list(range(n))

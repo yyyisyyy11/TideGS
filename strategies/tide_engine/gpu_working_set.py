@@ -7,7 +7,7 @@ and only the resident blocks are materialized on GPU per iteration.
 
 Architecture:
 - SSD Storage: Cold storage for all Gaussians (59 dims: xyz+scale+rot+opacity+SH)
-- CPU RAM: Warm cache with LRU eviction (pinned memory)
+- CPU RAM: Warm cache with LRU eviction and separate pinned transfer slots
 - GPU VRAM: Hot working set (resident blocks)
 
 Key features:
@@ -17,8 +17,11 @@ Key features:
 """
 
 import torch
+from utils import scaling_diag as diag
+from utils.tide_trace import tide_range
 import numpy as np
 import threading
+import time
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -114,6 +117,213 @@ if triton is not None:
             )
             tl.store(output + block_position * 6 + 3 + axis, tl.max(values, axis=0))
 
+    @triton.jit
+    def _unpack_persistent_blocks_kernel(
+        source,
+        source_starts,
+        target_starts,
+        row_counts,
+        block_ids,
+        target_xyz,
+        target_scaling,
+        target_rotation,
+        target_opacity,
+        target_features_dc,
+        target_features_rest,
+        target_global_ids,
+        SOURCE_UNIFIED: tl.constexpr,
+        BLOCK_ROWS: tl.constexpr,
+        COPY_BLOCK_SIZE: tl.constexpr,
+    ):
+        block_position = tl.program_id(0)
+        offsets = tl.program_id(1) * COPY_BLOCK_SIZE + tl.arange(0, COPY_BLOCK_SIZE)
+        row_count = tl.load(row_counts + block_position)
+        mask = offsets < row_count * 59
+        row = offsets // 59
+        column = offsets - row * 59
+        source_row = tl.load(source_starts + block_position) + row
+        target_row = tl.load(target_starts + block_position) + row
+
+        source_column = column
+        if SOURCE_UNIFIED:
+            source_column = tl.where(
+                (column >= 3) & (column < 10), column + 1, source_column
+            )
+            source_column = tl.where(column == 10, 3, source_column)
+        value = tl.load(
+            source + source_row * 59 + source_column,
+            mask=mask,
+            other=0.0,
+        )
+
+        xyz_mask = mask & (column < 3)
+        scaling_mask = mask & (column >= 3) & (column < 6)
+        rotation_mask = mask & (column >= 6) & (column < 10)
+        opacity_mask = mask & (column == 10)
+        dc_mask = mask & (column >= 11) & (column < 14)
+        rest_mask = mask & (column >= 14)
+        tl.store(target_xyz + target_row * 3 + column, value, mask=xyz_mask)
+        tl.store(
+            target_scaling + target_row * 3 + (column - 3),
+            value,
+            mask=scaling_mask,
+        )
+        tl.store(
+            target_rotation + target_row * 4 + (column - 6),
+            value,
+            mask=rotation_mask,
+        )
+        tl.store(target_opacity + target_row, value, mask=opacity_mask)
+        tl.store(
+            target_features_dc + target_row * 3 + (column - 11),
+            value,
+            mask=dc_mask,
+        )
+        tl.store(
+            target_features_rest + target_row * 45 + (column - 14),
+            value,
+            mask=rest_mask,
+        )
+
+        global_mask = mask & (column == 0)
+        block_id = tl.load(block_ids + block_position)
+        tl.store(
+            target_global_ids + target_row,
+            block_id * BLOCK_ROWS + row,
+            mask=global_mask,
+        )
+
+
+class _LoadTiming:
+    """Generation-local timing, frozen before pooled CUDA events are reused."""
+
+    def __init__(self, start, end):
+        self.start, self.end = start, end
+        self._elapsed_ms = None
+
+    def freeze(self):
+        if self._elapsed_ms is None:
+            self.end.synchronize()
+            self._elapsed_ms = float(self.start.elapsed_time(self.end))
+        return self._elapsed_ms
+
+    def synchronize(self):
+        self.freeze()
+
+    def query(self):
+        return self._elapsed_ms is not None or self.end.query()
+
+    def elapsed_time(self, other):
+        return self.freeze()
+
+
+class _LoadTimings:
+    def __init__(self, timings):
+        self.timings = timings
+
+    def synchronize(self):
+        for timing in self.timings:
+            timing.synchronize()
+
+    def query(self):
+        return all(timing.query() for timing in self.timings)
+
+    def elapsed_time(self, other):
+        return sum(timing.freeze() for timing in self.timings)
+
+
+def _host_empty(shape, dtype):
+    try:
+        return torch.empty(shape, dtype=dtype, pin_memory=True)
+    except RuntimeError:
+        return torch.empty(shape, dtype=dtype)
+
+
+class _PersistentLoadLeaseSlot:
+    def __init__(self):
+        self.packed_cpu = None
+        self.aux_cpu = None
+        self.aux_gpu = None
+        self.is_pinned = False
+        self.start_event = torch.cuda.Event(enable_timing=True)
+        self.end_event = torch.cuda.Event(enable_timing=True)
+        self.in_use = False
+        self.sequence = -1
+        self.timing = None
+
+    @property
+    def host_bytes(self):
+        return sum(t.numel() * t.element_size()
+                   for t in (self.packed_cpu, self.aux_cpu) if t is not None)
+
+
+class _PersistentLoadLeasePool:
+    def __init__(self, device, max_slots=2, max_host_bytes=256 * 1024 * 1024):
+        if max_slots < 1 or max_host_bytes < max_slots * 8:
+            raise ValueError("Invalid H2D lease pool limits")
+        self.device = device
+        self.max_slots = max_slots
+        self.max_host_bytes = max_host_bytes
+        self.slots = []
+        self.sequence = 0
+
+    @property
+    def slot_host_bytes(self):
+        return self.max_host_bytes // self.max_slots
+
+    def borrow(self, rows, aux_count):
+        borrow_start = diag.start()
+        if rows * 59 * 4 + aux_count * 8 > self.slot_host_bytes:
+            raise ValueError("H2D chunk exceeds host lease budget")
+        slot = next((s for s in self.slots
+                     if not s.in_use or s.end_event.query()), None)
+        if slot is None and len(self.slots) < self.max_slots:
+            slot = _PersistentLoadLeaseSlot()
+            self.slots.append(slot)
+        if slot is None:
+            slot = min(self.slots, key=lambda s: s.sequence)
+            t = diag.start()
+            slot.end_event.synchronize()
+            diag.end("param.slot_sync", t)
+        if slot.timing is not None:
+            t = diag.start()
+            slot.timing.freeze()
+            diag.end("param.event_retire", t)
+        old_rows = 0 if slot.packed_cpu is None else slot.packed_cpu.shape[0]
+        old_aux = 0 if slot.aux_cpu is None else slot.aux_cpu.numel()
+        target_rows, target_aux = max(rows, old_rows), max(aux_count, old_aux)
+        if target_rows * 236 + target_aux * 8 > self.slot_host_bytes:
+            # Retire completed storage before allocating the new bounded shape.
+            slot.packed_cpu = slot.aux_cpu = slot.aux_gpu = None
+            target_rows, target_aux = rows, aux_count
+        if slot.packed_cpu is None or target_rows > old_rows:
+            t = diag.start()
+            slot.packed_cpu = None
+            diag.end("param.drop_host_ref", t, size=old_rows * 236)
+            t = diag.start()
+            slot.packed_cpu = _host_empty((target_rows, 59), torch.float32)
+            slot.is_pinned = bool(slot.packed_cpu.is_pinned())
+            diag.end("param.alloc_pinned" if slot.is_pinned else "param.alloc_cpu",
+                     t, size=target_rows * 236, span=True)
+        elif borrow_start and rows:
+            diag.end("param.reused_slot", borrow_start, size=rows * 236)
+        if slot.aux_cpu is None or target_aux > old_aux:
+            t = diag.start()
+            slot.aux_cpu = slot.aux_gpu = None
+            slot.aux_cpu = _host_empty((target_aux,), torch.long)
+            slot.aux_gpu = torch.empty(target_aux, dtype=torch.long, device=self.device)
+            diag.end("param.aux_replace", t, size=target_aux * 8)
+        slot.in_use = False
+        slot.sequence = self.sequence
+        self.sequence += 1
+        diag.end("param.borrow", borrow_start, size=rows * 236, span=True)
+        return slot
+
+    def submit(self, slot):
+        slot.in_use = True
+        slot.timing = _LoadTiming(slot.start_event, slot.end_event)
+        return slot.timing
+
 
 class PendingBlockBounds:
     """Compact per-block bounds awaiting one asynchronous D2H copy."""
@@ -145,24 +355,58 @@ class PendingBlockWriteback:
         self,
         plans,
         packed_cpu,
+        start_event,
         ready_event,
+        block_versions=None,
+        origin_iteration=None,
+        block_origin_iterations=None,
         release_event=None,
         gpu_refs=None,
+        generation=0,
     ):
+        self.generation = int(generation)
+        self._gpu_elapsed_ms: Optional[float] = None
+        self._released = False
         self.plans = plans
         self.packed_cpu = packed_cpu
+        self.start_event = start_event
         self.ready_event = ready_event
+        self.block_versions = {
+            int(block_id): int(version)
+            for block_id, version in (block_versions or {}).items()
+        }
+        self.block_origin_iterations = {
+            int(block_id): int(iteration)
+            for block_id, iteration in (block_origin_iterations or {}).items()
+        }
+        if origin_iteration is not None:
+            for block_id, _ in plans:
+                self.block_origin_iterations.setdefault(
+                    int(block_id),
+                    int(origin_iteration),
+                )
+        origins = set(self.block_origin_iterations.values())
+        self.origin_iteration = next(iter(origins)) if len(origins) == 1 else None
         self.release_event = release_event
         self.gpu_refs = list(gpu_refs or [])
         self._result = None
-        self._wait_lock = threading.Lock()
+        self._wait_lock = threading.RLock()
 
     @property
     def block_ids(self) -> List[int]:
         return [int(block_id) for block_id, _ in self.plans]
 
     def wait_gpu(self) -> None:
-        self.ready_event.synchronize()
+        with self._wait_lock:
+            if self._gpu_elapsed_ms is None:
+                if self._released:
+                    raise RuntimeError("Writeback lease has been released")
+                self.ready_event.synchronize()
+                self._gpu_elapsed_ms = float(self.start_event.elapsed_time(self.ready_event))
+
+    def gpu_elapsed_ms(self) -> float:
+        self.wait_gpu()
+        return self._gpu_elapsed_ms
 
     def wait(self) -> Dict[int, torch.Tensor]:
         if self._result is not None:
@@ -180,8 +424,15 @@ class PendingBlockWriteback:
         return result
 
     def release(self) -> None:
-        if self.release_event is not None:
-            self.release_event.set()
+        with self._wait_lock:
+            if self._released:
+                return
+            self.wait_gpu()
+            self._released = True
+            self.start_event = self.ready_event = None
+            self.gpu_refs.clear()
+            if self.release_event is not None:
+                self.release_event.set()
 
 
 class GPUWorkingSet:
@@ -220,6 +471,7 @@ class GPUWorkingSet:
             device: Target device (usually 'cuda')
             verbose: Print routine working-set lifecycle messages
         """
+        self._layout_version: int = 0
         self.num_total = num_total_gaussians
         self.block_size = block_size
         self.device = torch.device(device)
@@ -264,7 +516,16 @@ class GPUWorkingSet:
         # Compact block-start lookup: O(num_blocks) instead of O(N)
         self._block_starts: Optional[torch.Tensor] = None
 
+        # The distributed path keeps rank-local blocks in stable GPU slots.
+        self._persistent_slot_capacity = 0
+        self._persistent_block_to_slot: Dict[int, int] = {}
+        self._persistent_free_slots: List[int] = []
+
         self._writeback_stream = torch.cuda.Stream(device=self.device)
+        # Persistent resident materialization has its own stream.  The caller
+        # waits on the returned ready_event before binding the tensors to the
+        # training stream, so H2D/unpack can overlap CPU planning and cache I/O.
+        self._load_stream = torch.cuda.Stream(device=self.device)
         self._writeback_staging_slots: List[Optional[torch.Tensor]] = [None, None]
         self._writeback_gpu_staging_slots: List[Optional[torch.Tensor]] = [None, None]
         self._writeback_staging_capacities = [0, 0]
@@ -272,6 +533,9 @@ class GPUWorkingSet:
         for available in self._writeback_slot_available:
             available.set()
         self._next_writeback_slot = 0
+        self._load_lease_pool = _PersistentLoadLeasePool(self.device)
+        self._writeback_resources = [_PersistentLoadLeaseSlot() for _ in range(2)]
+        self._writeback_generations = [0, 0]
         self.writeback_stats = {
             'batched_writebacks': 0,
             'batched_writeback_blocks': 0,
@@ -285,6 +549,14 @@ class GPUWorkingSet:
         self._log(f"[GPUWorkingSet] Initialized for {num_total_gaussians:,} Gaussians")
         self._log(f"[GPUWorkingSet] Block size: {block_size:,}, Total blocks: {self.num_blocks}")
         self._log("[GPUWorkingSet] Managing all parameters (geometry + SH = 59 dims)")
+
+    @property
+    def layout_version(self) -> int:
+        return self._layout_version
+
+    def bump_layout_version(self) -> int:
+        self._layout_version += 1
+        return self._layout_version
 
     def _log(self, message: str) -> None:
         if self.verbose:
@@ -309,9 +581,14 @@ class GPUWorkingSet:
         self._block_starts = torch.full(
             (self.num_blocks,), -1, dtype=torch.long, device=self.device,
         )
-        for block_id, s in self.block_to_gpu_slice.items():
-            if 0 <= block_id < self.num_blocks:
-                self._block_starts[block_id] = s.start
+        valid_items = [
+            (int(block_id), int(block_slice.start))
+            for block_id, block_slice in self.block_to_gpu_slice.items()
+            if 0 <= int(block_id) < self.num_blocks
+        ]
+        if valid_items:
+            mapping = torch.tensor(valid_items, dtype=torch.long, device=self.device)
+            self._block_starts.index_copy_(0, mapping[:, 0], mapping[:, 1])
 
     def global_to_local(self, global_ids: torch.Tensor) -> torch.Tensor:
         """Map global Gaussian IDs to working-set-local indices.
@@ -372,11 +649,15 @@ class GPUWorkingSet:
             int(geometry_cache['opacity'].shape[0]),
             int(sh_cache.shape[0]),
         )
+        layout_before = self.layout_version
         self.refresh_topology(inferred_num_total)
         
         # Clear previous working set
-        self.clear()
+        self._clear_storage()
         
+        if self.layout_version == layout_before:
+            self.bump_layout_version()
+
         # Collect Gaussian IDs for all visible blocks
         all_gaussian_ids = []
         for block_id in sorted(visible_block_ids):
@@ -443,6 +724,339 @@ class GPUWorkingSet:
             'features_dc': self.gpu_features_dc,
             'features_rest': self.gpu_features_rest
         }
+
+    def _persistent_component_tensors(self) -> Dict[str, torch.Tensor]:
+        return {
+            'xyz': self.gpu_xyz,
+            'scaling': self.gpu_scaling,
+            'rotation': self.gpu_rotation,
+            'opacity': self.gpu_opacity,
+            'features_dc': self.gpu_features_dc,
+            'features_rest': self.gpu_features_rest,
+        }
+
+    def _ensure_persistent_slot_capacity(self, required_slots: int) -> int:
+        if required_slots <= self._persistent_slot_capacity:
+            return 0
+
+        old_capacity = self._persistent_slot_capacity
+        target_capacity = max(required_slots, max(1, old_capacity * 2))
+        target_rows = target_capacity * self.block_size
+        old_rows = old_capacity * self.block_size
+        old_tensors = self._persistent_component_tensors()
+        specs = {
+            'xyz': 3,
+            'scaling': 3,
+            'rotation': 4,
+            'opacity': 1,
+            'features_dc': 3,
+            'features_rest': 45,
+        }
+        new_tensors = {
+            name: torch.empty(
+                (target_rows, width),
+                dtype=torch.float32,
+                device=self.device,
+            )
+            for name, width in specs.items()
+        }
+        new_global_ids = torch.full(
+            (target_rows,),
+            -1,
+            dtype=torch.long,
+            device=self.device,
+        )
+        if old_rows:
+            with torch.no_grad():
+                for name, tensor in new_tensors.items():
+                    tensor[:old_rows].copy_(old_tensors[name].detach())
+                new_global_ids[:old_rows].copy_(self.local_to_global_idx)
+
+        self.gpu_xyz = new_tensors['xyz']
+        self.gpu_scaling = new_tensors['scaling']
+        self.gpu_rotation = new_tensors['rotation']
+        self.gpu_opacity = new_tensors['opacity']
+        self.gpu_features_dc = new_tensors['features_dc']
+        self.gpu_features_rest = new_tensors['features_rest']
+        self.local_to_global_idx = new_global_ids
+        free_slots = set(self._persistent_free_slots)
+        free_slots.update(range(old_capacity, target_capacity))
+        self._persistent_free_slots = sorted(free_slots, reverse=True)
+        self._persistent_slot_capacity = target_capacity
+        return target_capacity - old_capacity
+
+    @staticmethod
+    def _block_layout_columns(layout) -> Dict[str, slice]:
+        from storage.block_reader import BlockLayout
+
+        if layout == BlockLayout.UNIFIED:
+            return {
+                'xyz': slice(0, 3),
+                'opacity': slice(3, 4),
+                'scaling': slice(4, 7),
+                'rotation': slice(7, 11),
+                'features_dc': slice(11, 14),
+                'features_rest': slice(14, 59),
+            }
+        if layout == BlockLayout.CACHE:
+            return {
+                'xyz': slice(0, 3),
+                'scaling': slice(3, 6),
+                'rotation': slice(6, 10),
+                'opacity': slice(10, 11),
+                'features_dc': slice(11, 14),
+                'features_rest': slice(14, 59),
+            }
+        raise ValueError(f'Unsupported block layout: {layout!r}')
+
+    def _upload_long_vector(self, load_slot, name, values, *, stream):
+        # All auxiliary vectors for a lease are packed into one host/GPU pair.
+        count = len(values)
+        load_slot.aux_cpu[:count].numpy()[:] = values
+        load_slot.aux_gpu[:count].copy_(
+            load_slot.aux_cpu[:count], non_blocking=bool(load_slot.aux_cpu.is_pinned()),
+        )
+        return load_slot.aux_gpu[:count]
+
+    def _update_persistent_slots(self, target, enable_retention):
+        """Only change slices belonging to released or newly assigned slots."""
+        slots = self._persistent_block_to_slot
+        free = self._persistent_free_slots
+        evicted = slots.keys() - target if enable_retention else set(slots)
+        incoming = sorted(target.difference(slots) if enable_retention else target)
+        changed = set()
+        for block in evicted:
+            slot = slots.pop(block)
+            changed.add(slot)
+            free.append(slot)
+            del self.block_to_gpu_slice[block]
+        if evicted:
+            free.sort(reverse=True)
+        for block in incoming:
+            if not free:
+                raise RuntimeError("Persistent GPU slot allocator exhausted")
+            slot = free.pop()
+            slots[block] = slot
+            changed.add(slot)
+            start = slot * self.block_size
+            count = min(self.block_size, self.num_total - block * self.block_size)
+            self.block_to_gpu_slice[block] = slice(start, start + count)
+        if changed:
+            self._block_starts = None  # global_to_local builds this lazily.
+        rows = len(target) * self.block_size
+        if self.num_blocks - 1 in target:
+            rows -= self.num_blocks * self.block_size - self.num_total
+        return incoming, sorted(changed), rows
+
+    def _load_visible_blocks_persistent(
+        self,
+        visible_block_ids: List[int],
+        *,
+        enable_retention: bool,
+        block_reader,
+        capture_timeline: bool = False,
+        load_stream=None,
+        layout_before=None,
+    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
+        """Materialize a distributed rank working set into stable GPU slots."""
+
+        if layout_before is None:
+            layout_before = self.layout_version
+        load_stream = load_stream or self._load_stream
+        load_start = time.perf_counter()
+        target_set = {int(block_id) for block_id in visible_block_ids
+                      if 0 <= int(block_id) < self.num_blocks}
+        sorted_visible = sorted(target_set)
+        if self.gpu_xyz is None:
+            empty_widths = {
+                'xyz': 3,
+                'scaling': 3,
+                'rotation': 4,
+                'opacity': 1,
+                'features_dc': 3,
+                'features_rest': 45,
+            }
+            empty_tensors = {
+                name: torch.empty(
+                    (0, width),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                for name, width in empty_widths.items()
+            }
+            self.gpu_xyz = empty_tensors['xyz']
+            self.gpu_scaling = empty_tensors['scaling']
+            self.gpu_rotation = empty_tensors['rotation']
+            self.gpu_opacity = empty_tensors['opacity']
+            self.gpu_features_dc = empty_tensors['features_dc']
+            self.gpu_features_rest = empty_tensors['features_rest']
+            self.local_to_global_idx = torch.empty(
+                (0,), dtype=torch.long, device=self.device
+            )
+
+        mapping = diag.start()
+        with tide_range("tide.cpu.resident.slot_map"):
+            # Evicted slots may still be a source for a queued D2H writeback.
+            with tide_range("tide.wait.gpu_writeback"):
+                torch.cuda.current_stream(self.device).wait_stream(self._writeback_stream)
+            growth_blocks = self._ensure_persistent_slot_capacity(len(target_set))
+            incoming_blocks, changed_slots, num_gaussians = self._update_persistent_slots(
+                target_set, enable_retention
+            )
+            if (growth_blocks or changed_slots) and self.layout_version == layout_before:
+                self.bump_layout_version()
+        diag.end("param.map", mapping, items=len(incoming_blocks))
+        foreground_read_ms = 0.0
+        h2d_submit_ns = time.perf_counter_ns() if capture_timeline else None
+        h2d_bytes = 0
+        timings = []
+        current_stream = torch.cuda.current_stream(self.device)
+        # Keep the D2H -> current -> load dependency, including eviction-only loads.
+        pool = self._load_lease_pool
+        # Clear only changed slots. Separate bounded leases keep index DMA alive.
+        clear_chunk = max(1, pool.slot_host_bytes // 8)
+        for offset in range(0, len(changed_slots), clear_chunk):
+            values = changed_slots[offset:offset + clear_chunk]
+            slot = pool.borrow(0, len(values))
+            t = diag.start()
+            with torch.cuda.stream(current_stream):
+                slot.start_event.record(current_stream)
+                slot_ids = self._upload_long_vector(slot, "changed_slots", values, stream=current_stream)
+                self.local_to_global_idx.view(
+                    self._persistent_slot_capacity, self.block_size,
+                ).index_fill_(0, slot_ids, -1)
+                slot.end_event.record(current_stream)
+            diag.end("param.clear_index", t, size=len(values) * 8, span=True)
+            timings.append(pool.submit(slot))
+
+        load_stream.wait_stream(current_stream)
+
+        # A block must fit one lease; larger batches are split at block boundaries.
+        bytes_per_block = self.block_size * 236 + 4 * 8
+        blocks_per_chunk = pool.slot_host_bytes // bytes_per_block
+        if incoming_blocks and blocks_per_chunk < 1:
+            raise ValueError("H2D host budget cannot hold one parameter block")
+        for offset in range(0, len(incoming_blocks), max(1, blocks_per_chunk)):
+            ids = incoming_blocks[offset:offset + blocks_per_chunk]
+            row_counts = [min(self.block_size, self.num_total - bid * self.block_size) for bid in ids]
+            rows = sum(row_counts)
+            slot = pool.borrow(rows, 4 * len(ids))
+            packed_cpu = slot.packed_cpu[:rows]
+            if diag.active is not None:
+                diag.active.sample_pages("param_stage", packed_cpu)
+            read_start = time.perf_counter()
+            t = diag.start()
+            trusted = getattr(block_reader, 'read_batch_trusted', None)
+            source_starts = []
+            cursor = 0
+            for count in row_counts:
+                source_starts.append(cursor)
+                cursor += count
+            with tide_range("tide.cpu.resident.read_batch"):
+                if callable(trusted):
+                    layout = trusted(ids, out=packed_cpu, expected_rows=row_counts, total_rows=rows)
+                else:
+                    batch = block_reader.read_batch(ids, out=packed_cpu)
+                    if tuple(batch.block_ids) != tuple(ids):
+                        raise RuntimeError("BlockReader returned a different persistent materialization order")
+                    if (batch.tensor.device.type != 'cpu' or tuple(batch.tensor.shape) != (rows, 59)
+                            or batch.tensor.dtype != torch.float32):
+                        raise ValueError("Invalid persistent BlockBatch tensor")
+                    for bid, count, start in zip(ids, row_counts, source_starts):
+                        if batch.block_slices.get(bid) != slice(start, start + count):
+                            raise ValueError(f"Invalid persistent block slice for {bid}")
+                    # Custom readers may return their own storage; lease the copy.
+                    if batch.tensor.data_ptr() != packed_cpu.data_ptr():
+                        packed_cpu.copy_(batch.tensor)
+                    layout = batch.layout
+                    del batch
+            diag.end("param.foreground", t, size=rows * 236, items=len(ids), span=True)
+            foreground_read_ms += (time.perf_counter() - read_start) * 1000.0
+            columns = self._block_layout_columns(layout)
+            target_starts = [self.block_to_gpu_slice[bid].start for bid in ids]
+            with torch.cuda.stream(load_stream):
+                event_begin = diag.start()
+                slot.start_event.record(load_stream)
+                copy_begin = diag.start()
+                packed_gpu = packed_cpu.to(self.device, non_blocking=slot.is_pinned)
+                h2d_bytes += rows * 236
+                metadata_begin = diag.start()
+                metadata = self._upload_long_vector(
+                    slot, "unpack", source_starts + target_starts + row_counts + ids, stream=load_stream,
+                ).view(4, len(ids))
+                unpack_begin = diag.start()
+                if triton is not None:
+                    from storage.block_reader import BlockLayout
+                    _unpack_persistent_blocks_kernel[(len(ids), triton.cdiv(self.block_size * 59, 256))](
+                        packed_gpu, *metadata.unbind(0),
+                        self.gpu_xyz, self.gpu_scaling, self.gpu_rotation,
+                        self.gpu_opacity, self.gpu_features_dc, self.gpu_features_rest,
+                        self.local_to_global_idx,
+                        SOURCE_UNIFIED=layout == BlockLayout.UNIFIED,
+                        BLOCK_ROWS=self.block_size, COPY_BLOCK_SIZE=256, num_warps=4,
+                    )
+                else:
+                    with torch.no_grad():
+                        for bid, start, count in zip(ids, source_starts, row_counts):
+                            target = self.block_to_gpu_slice[bid]
+                            for name, column in columns.items():
+                                self._persistent_component_tensors()[name][target].copy_(packed_gpu[start:start + count, column])
+                            self.local_to_global_idx[target] = torch.arange(
+                                bid * self.block_size, bid * self.block_size + count,
+                                dtype=torch.long, device=self.device,
+                            )
+                event_finish = diag.start()
+                slot.end_event.record(load_stream)
+                if event_begin:
+                    stop = diag.start()
+                    d = diag.active
+                    d.add("param.event_start", event_begin, copy_begin)
+                    d.add("param.upload", copy_begin, metadata_begin, size=rows * 236,
+                          items=len(ids), span=True)
+                    d.add("param.metadata", metadata_begin, unpack_begin, size=len(ids) * 32)
+                    d.add("param.unpack_launch", unpack_begin, event_finish, items=len(ids))
+                    d.add("param.event_end", event_finish, stop)
+            timings.append(pool.submit(slot))
+            del packed_cpu
+        if not timings:
+            slot = pool.borrow(0, 0)
+            with torch.cuda.stream(load_stream):
+                slot.start_event.record(load_stream)
+                slot.end_event.record(load_stream)
+            timings.append(pool.submit(slot))
+        timing = _LoadTimings(timings)
+        self.loaded_blocks = sorted_visible
+        self.previous_blocks = list(sorted_visible)
+        hotspot_count = len(sorted_visible) - len(incoming_blocks)
+        cold_count = len(incoming_blocks)
+        total_count = len(sorted_visible)
+        self.hotspot_stats['total_iterations'] += 1
+        self.hotspot_stats['total_blocks_loaded'] += total_count
+        self.hotspot_stats['total_blocks_retained'] += hotspot_count
+        self.hotspot_stats['total_blocks_cold'] += cold_count
+        allocated_rows = self._persistent_slot_capacity * self.block_size
+        stats = {
+            'hotspot_count': hotspot_count,
+            'cold_count': cold_count,
+            'total_count': total_count,
+            'hit_rate': hotspot_count / total_count if total_count else 0.0,
+            'memory_mb': allocated_rows * 59 * 4 / (1024 ** 2),
+            'num_gaussians': num_gaussians,
+            'data_reused_count': hotspot_count,
+            'foreground_read_ms': foreground_read_ms,
+            'cpu_materialize_ms': max(
+                0.0,
+                (time.perf_counter() - load_start) * 1000.0 - foreground_read_ms,
+            ),
+            'h2d_events': (timing, timing),
+            'ready_event': slot.end_event,
+            'load_stream': load_stream,
+            'h2d_submit_ns': h2d_submit_ns,
+            'h2d_bytes': h2d_bytes,
+            'gpu_slot_capacity_blocks': self._persistent_slot_capacity,
+            'gpu_slot_growth_blocks': growth_blocks,
+        }
+        return self._persistent_component_tensors(), stats
     
     def load_visible_blocks_with_retention(
         self,
@@ -451,6 +1065,9 @@ class GPUWorkingSet:
         enable_retention: bool = True,
         unified_params: 'torch.Tensor | None' = None,
         block_reader: 'Optional[object]' = None,
+        allow_gpu_hotspots: bool = False,
+        capture_timeline: bool = False,
+        load_stream=None,
     ) -> Tuple[Dict[str, torch.Tensor], Dict[str, int]]:
         """
         Load visible blocks with resident-block overlap reuse.
@@ -470,18 +1087,38 @@ class GPUWorkingSet:
                 ``BlockReader`` protocol from ``storage.block_reader`` and expose a
                 ``layout`` attribute (``BlockLayout.UNIFIED`` or ``BlockLayout.CACHE``).
                 When provided, it supersedes both older parameters.
+            allow_gpu_hotspots: Preserve overlapping GPU blocks while using the
+                block reader for cold blocks. The caller must flush dirty evictions.
+            load_stream: Optional CUDA stream for H2D/unpack submission. When
+                omitted, the manager's persistent load stream is used.
             
         Returns:
             Tuple of:
             - Dict of GPU tensors: {xyz, scaling, rotation, opacity, features_dc, features_rest}
             - Stats dict with existing names: {hotspot_count, cold_count, total_count, hit_rate}
         """
+        layout_before = self.layout_version
+        load_start = time.perf_counter()
+        foreground_read_ms = 0.0
         # Topology may change after densification/pruning; trust whichever source
         # reports the current total count.
         if block_reader is not None:
             self.refresh_topology(int(block_reader.total_gaussians))
         elif unified_params is not None:
             self.refresh_topology(int(unified_params.shape[0]))
+
+        if allow_gpu_hotspots and block_reader is not None:
+            return self._load_visible_blocks_persistent(
+                visible_block_ids,
+                enable_retention=enable_retention,
+                block_reader=block_reader,
+                capture_timeline=capture_timeline,
+                load_stream=load_stream,
+                layout_before=layout_before,
+            )
+
+        if self.layout_version == layout_before:
+            self.bump_layout_version()
 
         visible_set = set(int(block_id) for block_id in visible_block_ids if 0 <= int(block_id) < self.num_blocks)
         previous_set = set(self.previous_blocks)
@@ -503,6 +1140,7 @@ class GPUWorkingSet:
             self.local_to_global_idx = torch.empty(0, dtype=torch.long, device=self.device)
             self.previous_blocks = []
             self.block_to_gpu_slice.clear()
+            self._block_starts = None
             
             stats = {
                 'hotspot_count': 0,
@@ -558,7 +1196,7 @@ class GPUWorkingSet:
         # between iterations.
         ssd_mode = (block_reader is not None) or (unified_params is not None)
         can_use_gpu_hotspots = (
-            not ssd_mode
+            (not ssd_mode or allow_gpu_hotspots)
             and hotspot_count > 0
             and self.gpu_xyz is not None
         )
@@ -596,6 +1234,9 @@ class GPUWorkingSet:
         num_new_gaussians = len(new_local_to_global)
         
         # Allocate new GPU tensors
+        h2d_start_event = torch.cuda.Event(enable_timing=True)
+        h2d_end_event = torch.cuda.Event(enable_timing=True)
+        h2d_start_event.record()
         new_xyz = torch.empty(num_new_gaussians, 3, device=self.device, dtype=torch.float32)
         new_scaling = torch.empty(num_new_gaussians, 3, device=self.device, dtype=torch.float32)
         new_rotation = torch.empty(num_new_gaussians, 4, device=self.device, dtype=torch.float32)
@@ -618,7 +1259,10 @@ class GPUWorkingSet:
                 bid for bid in sorted_visible
                 if not (can_use_gpu_hotspots and bid in old_block_to_gpu_slice)
             ]
-            cold_blocks_source = block_reader.read_blocks(cold_ids_for_reader)
+            read_start = time.perf_counter()
+            with tide_range("tide.cpu.resident.cache_fetch"):
+                cold_blocks_source = block_reader.read_blocks(cold_ids_for_reader)
+            foreground_read_ms = (time.perf_counter() - read_start) * 1000.0
 
         offset = 0
         for block_id in sorted_visible:
@@ -647,7 +1291,8 @@ class GPUWorkingSet:
                 # TieredCacheBlockReader    -> xyz | scale   | rot   | opacity | dc | rest
                 # ============================================================
                 block_tensor = cold_blocks_source[block_id][:block_len]
-                src_gpu = block_tensor.to(self.device, non_blocking=True)
+                with tide_range("tide.gpu.transfer.h2d"):
+                    src_gpu = block_tensor.to(self.device, non_blocking=True)
                 from storage.block_reader import BlockLayout  # local import avoids cold-path import cost
                 if cold_source_layout == BlockLayout.UNIFIED:
                     new_xyz[s] = src_gpu[:, 0:3]
@@ -667,7 +1312,8 @@ class GPUWorkingSet:
                 # [Fallback] Read directly from unified_params (CPU pinned)
                 # Layout: xyz(3)|opacity(1)|scaling(3)|rotation(4)|dc(3)|rest(45)
                 src = unified_params.data[start_idx:end_idx]
-                src_gpu = src.to(self.device, non_blocking=True)
+                with tide_range("tide.gpu.transfer.h2d"):
+                    src_gpu = src.to(self.device, non_blocking=True)
                 new_xyz[s] = src_gpu[:, 0:3]
                 new_opacity[s] = src_gpu[:, 3:4]
                 new_scaling[s] = src_gpu[:, 4:7]
@@ -677,7 +1323,8 @@ class GPUWorkingSet:
             elif active_blocks_ram is not None and block_id in active_blocks_ram:
                 # [Fallback] From TieredCache-style dict; cache layout.
                 block_tensor = active_blocks_ram[block_id]  # (block_size, 59) CPU
-                block_gpu = block_tensor[:block_len].to(self.device, non_blocking=True)
+                with tide_range("tide.gpu.transfer.h2d"):
+                    block_gpu = block_tensor[:block_len].to(self.device, non_blocking=True)
                 new_xyz[s] = block_gpu[:, 0:3]
                 new_scaling[s] = block_gpu[:, 3:6]
                 new_rotation[s] = block_gpu[:, 6:10]
@@ -697,6 +1344,7 @@ class GPUWorkingSet:
             # Record slice mapping
             self.block_to_gpu_slice[block_id] = s
             offset += block_len
+        h2d_end_event.record()
         
         # ====================================================================
         # STEP 4.5: Ensure DMA transfers complete before GPU kernels read data
@@ -760,6 +1408,12 @@ class GPUWorkingSet:
             'memory_mb': memory_mb,
             'num_gaussians': num_new_gaussians,
             'data_reused_count': data_reused,
+            'foreground_read_ms': foreground_read_ms,
+            'cpu_materialize_ms': max(
+                0.0,
+                (time.perf_counter() - load_start) * 1000.0 - foreground_read_ms,
+            ),
+            'h2d_events': (h2d_start_event, h2d_end_event),
         }
         
         return {
@@ -849,6 +1503,24 @@ class GPUWorkingSet:
         
         return stats
 
+    def reserve_writeback_staging(self, *, global_cap, world_size, owned_blocks):
+        """Warm both slots before the first batch, without consuming a lease."""
+        if world_size < 1 or owned_blocks < 0:
+            raise ValueError("invalid world size or ownership count")
+        # Half the average rank capacity per slot, bounded to 2 GiB.
+        # Uncapped runs keep growing on demand.
+        blocks = (max(0, global_cap) + 2 * world_size - 1) // (2 * world_size)
+        blocks = min(blocks, owned_blocks, (2 << 30) // (self.block_size * 59 * 4))
+        if not blocks:
+            return 0
+        if not all(event.is_set() for event in self._writeback_slot_available):
+            raise RuntimeError("cannot reserve writeback storage while a slot is leased")
+        rows = min(self.num_total, blocks * self.block_size)
+        for i in range(len(self._writeback_staging_slots)):
+            self._ensure_writeback_slot(i, rows)
+            self._ensure_writeback_indices(i, blocks)
+        return blocks
+
     def _acquire_writeback_staging(
         self,
         required_rows: int,
@@ -858,9 +1530,17 @@ class GPUWorkingSet:
             slot_idx + 1
         ) % len(self._writeback_staging_slots)
         available = self._writeback_slot_available[slot_idx]
-        available.wait()
+        with tide_range("tide.wait.gpu_writeback"):
+            available.wait()
         available.clear()
+        try:
+            staging, gpu_staging = self._ensure_writeback_slot(slot_idx, required_rows)
+        except BaseException:
+            available.set()
+            raise
+        return staging, gpu_staging, available
 
+    def _ensure_writeback_slot(self, slot_idx, required_rows):
         staging = self._writeback_staging_slots[slot_idx]
         gpu_staging = self._writeback_gpu_staging_slots[slot_idx]
         if (
@@ -868,14 +1548,9 @@ class GPUWorkingSet:
             and gpu_staging is not None
             and required_rows <= self._writeback_staging_capacities[slot_idx]
         ):
-            return staging, gpu_staging, available
+            return staging, gpu_staging
 
-        try:
-            staging = torch.empty(
-                (required_rows, 59), dtype=torch.float32, pin_memory=True
-            )
-        except RuntimeError:
-            staging = torch.empty((required_rows, 59), dtype=torch.float32)
+        staging = _host_empty((required_rows, 59), torch.float32)
         gpu_staging = torch.empty(
             (required_rows, 59), dtype=torch.float32, device=self.device
         )
@@ -890,11 +1565,24 @@ class GPUWorkingSet:
             slot.is_pinned()
             for slot in self._writeback_staging_slots if slot is not None
         )
-        return staging, gpu_staging, available
+        return staging, gpu_staging
+
+    def _ensure_writeback_indices(self, slot_idx, count):
+        resource = self._writeback_resources[slot_idx]
+        if resource.aux_cpu is None or resource.aux_cpu.shape[1] < count:
+            capacity = max(count, 1 if resource.aux_cpu is None else resource.aux_cpu.shape[1] * 2)
+            cpu = _host_empty((3, capacity), torch.long)
+            gpu = torch.empty((3, capacity), dtype=torch.long, device=self.device)
+            resource.aux_cpu, resource.aux_gpu = cpu, gpu
+            resource.is_pinned = cpu.is_pinned()
+        return resource
 
     def stage_updated_blocks(
         self,
         updated_block_ids: List[int],
+        block_versions: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
     ) -> Optional[PendingBlockWriteback]:
         """Pack updated blocks and enqueue one batched D2H copy."""
         sources = {
@@ -930,25 +1618,30 @@ class GPUWorkingSet:
         pinned = bool(self.writeback_stats['pinned_staging'])
         packed_cpu = staging[:total_rows]
         packed_gpu = gpu_staging[:total_rows]
-        source_starts = torch.tensor(
-            [local_slice.start for local_slice in local_slices],
-            dtype=torch.long,
-            device=self.device,
-        )
-        row_counts = torch.tensor(
-            [row_count for _, row_count in plans],
-            dtype=torch.long,
-            device=self.device,
-        )
-        output_starts = torch.tensor(
-            np.cumsum([0] + [row_count for _, row_count in plans[:-1]]),
-            dtype=torch.long,
-            device=self.device,
-        )
-        ready_event = torch.cuda.Event()
+        slot_idx = (self._next_writeback_slot - 1) % 2
+        count = len(plans)
+        try:
+            resource = self._ensure_writeback_indices(slot_idx, count)
+        except BaseException:
+            release_event.set()
+            raise
+        self._writeback_generations[slot_idx] += 1
+        generation = self._writeback_generations[slot_idx]
+        # Use a compact prefix so one H2D copy carries all three vectors.
+        host_indices = resource.aux_cpu.view(-1)[:3 * count].view(3, count)
+        gpu_indices = resource.aux_gpu.view(-1)[:3 * count].view(3, count)
+        offset = 0
+        indices = host_indices.numpy()
+        for position, (local_slice, (_, row_count)) in enumerate(zip(local_slices, plans)):
+            indices[:, position] = (local_slice.start, row_count, offset)
+            offset += row_count
+        source_starts, row_counts, output_starts = gpu_indices.unbind(0)
+        start_event, ready_event = resource.start_event, resource.end_event
         current_stream = torch.cuda.current_stream(self.device)
         with torch.cuda.stream(self._writeback_stream):
             self._writeback_stream.wait_stream(current_stream)
+            start_event.record(self._writeback_stream)
+            gpu_indices.copy_(host_indices, non_blocking=resource.is_pinned)
             if triton is not None:
                 grid = (len(plans), triton.cdiv(self.block_size * 59, 256))
                 _pack_resident_rows_kernel[grid](
@@ -982,9 +1675,31 @@ class GPUWorkingSet:
         return PendingBlockWriteback(
             plans,
             packed_cpu,
+            start_event,
             ready_event,
+            block_versions={
+                block_id: int(block_versions[block_id])
+                for block_id, _ in plans
+                if block_versions is not None and block_id in block_versions
+            },
+            origin_iteration=origin_iteration,
+            block_origin_iterations={
+                block_id: int(block_origin_iterations[block_id])
+                for block_id, _ in plans
+                if (
+                    block_origin_iterations is not None
+                    and block_id in block_origin_iterations
+                )
+            },
             release_event=release_event,
-            gpu_refs=[packed_gpu, source_starts, row_counts, output_starts],
+            generation=generation,
+            gpu_refs=[
+                packed_gpu,
+                source_starts,
+                row_counts,
+                output_starts,
+                *sources.values(),
+            ],
         )
 
     def stage_block_bounds(
@@ -1067,6 +1782,10 @@ class GPUWorkingSet:
         preserves GPU data for inter-batch resident-overlap reuse and avoids expensive
         torch.cuda.empty_cache() CUDA synchronization.
         """
+        self.bump_layout_version()
+        self._clear_storage(release_cuda_cache)
+
+    def _clear_storage(self, release_cuda_cache: bool = True):
         self.gpu_xyz = None
         self.gpu_scaling = None
         self.gpu_rotation = None
@@ -1077,6 +1796,9 @@ class GPUWorkingSet:
         self.loaded_blocks.clear()
         self.local_to_global_idx = None
         self._block_starts = None
+        self._persistent_slot_capacity = 0
+        self._persistent_block_to_slot.clear()
+        self._persistent_free_slots.clear()
         
         # Force garbage collection
         if release_cuda_cache and torch.cuda.is_available():

@@ -108,22 +108,18 @@ class Camera(nn.Module):
         # self.K = self.create_k_on_gpu()
 
     def create_k_on_gpu(self):
-        # Set up rasterization configuration
-        image_width = int(self.image_width)
-        image_height = int(self.image_height)
+        return torch.tensor(self.intrinsics_values(), device="cuda")
+
+    def intrinsics_values(self):
         tanfovx = math.tan(self.FoVx * 0.5)
         tanfovy = math.tan(self.FoVy * 0.5)
         focal_length_x = self.image_width / (2 * tanfovx)
         focal_length_y = self.image_height / (2 * tanfovy)
-        K = torch.tensor(
-            [
-                [focal_length_x, 0, self.image_width / 2.0],
-                [0, focal_length_y, self.image_height / 2.0],
-                [0, 0, 1],
-            ],
-            device="cuda",
-        )
-        return K
+        return [
+            [focal_length_x, 0, self.image_width / 2.0],
+            [0, focal_length_y, self.image_height / 2.0],
+            [0, 0, 1],
+        ]
 
     def get_camera2world(self):
         return self.world_view_transform_backup.t().inverse()

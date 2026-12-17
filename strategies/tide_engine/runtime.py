@@ -6,16 +6,28 @@ It keeps release training constrained to the TideGS out-of-core configuration.
 
 from __future__ import annotations
 
+import math
 import os
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 from storage.schedule_utils import get_current_and_next_camera_batches
+from utils.tide_trace import tide_range
 
 from .resident_policy import (
     compute_passthrough_resident_transition,
     compute_topc_resident_transition,
 )
+
+
+_TOPC_RESIDENT_POLICIES = {"topc", "topc_strict", "topc_balanced"}
+_BALANCED_RESIDENT_POLICIES = {"topc_balanced"}
+_GPU_RESIDENT_STATE_MODES = {
+    "resident_blocks",
+    "resident_cpu_cache",
+    "resident_ssd_cache",
+}
 
 
 def _require_attr(args: Any, name: str, expected: Any) -> None:
@@ -45,10 +57,40 @@ def validate_tide_runtime_args(args: Any) -> None:
     _require_lower(args, "ssd_execution_mode", "paper")
     _require_lower(args, "paper_block_reader_backend", "tiered_cache")
     _require_lower(args, "paper_optimizer_backend", "gpu_resident")
-    _require_lower(args, "paper_optimizer_state_mode", "resident_blocks")
+    state_mode = str(getattr(args, "paper_optimizer_state_mode", "")).lower()
+    if state_mode not in _GPU_RESIDENT_STATE_MODES:
+        raise RuntimeError(
+            "Pure SSD/Tide release path requires a resident optimizer state mode; "
+            f"got {state_mode!r}."
+        )
+    if state_mode in {"resident_cpu_cache", "resident_ssd_cache"} and str(
+        getattr(args, "paper_optimizer_algorithm", "adam")
+    ).lower() != "adam":
+        raise RuntimeError(
+            f"paper_optimizer_state_mode={state_mode} currently supports Adam only"
+        )
     _require_lower(args, "paper_optimizer_deferred_mode", "off")
     _require_attr(args, "paper_free_unified_params", True)
     _require_attr(args, "disable_auto_densification", True)
+    tile_mode = str(
+        getattr(args, "tide_tile_contribution_mode", "off")
+    ).lower()
+    if tile_mode not in {"off", "profile", "apply"}:
+        raise RuntimeError(
+            "tide_tile_contribution_mode must be off, profile, or apply"
+        )
+    tile_threshold = float(
+        getattr(args, "tide_tile_alpha_threshold", 1.0 / 255.0)
+    )
+    if not math.isfinite(tile_threshold) or not 0.0 < tile_threshold <= 1.0 / 255.0:
+        raise RuntimeError("tide_tile_alpha_threshold must be in (0, 1/255]")
+    if tile_mode == "profile" and not bool(
+        getattr(args, "tide_grad_zero_metrics", False)
+    ):
+        raise RuntimeError(
+            "tide_tile_contribution_mode=profile requires "
+            "--tide_grad_zero_metrics"
+        )
 
 
 def paper_debug_logging_enabled(args: Any, is_paper_ssd_mode: bool = True) -> bool:
@@ -330,6 +372,9 @@ def compute_paper_block_sets(
     next_camera_ids_override: Optional[List[int]] = None,
     next_camera_blocks_override: Optional[Dict[int, List[int]]] = None,
 ) -> Dict[str, object]:
+    resident_selection_policy = str(resident_selection_policy).strip().lower()
+    if resident_selection_policy == "topc":
+        resident_selection_policy = "topc_strict"
     current_blocks = sorted(set(int(block_id) for block_id in current_block_ids))
 
     if next_camera_ids_override is not None and next_camera_blocks_override is not None:
@@ -354,7 +399,7 @@ def compute_paper_block_sets(
         next_camera_blocks = collect_camera_visible_blocks(storage_adapter, next_camera_ids)
         next_blocks = union_camera_visible_blocks(next_camera_blocks)
 
-    if resident_selection_policy in {"topc", "topc_strict", "topc_balanced"}:
+    if resident_selection_policy in _TOPC_RESIDENT_POLICIES:
         transition = compute_topc_resident_transition(
             current_active_blocks=current_blocks,
             next_active_blocks=next_blocks,
@@ -365,7 +410,7 @@ def compute_paper_block_sets(
             lambda_weight=resident_lambda,
             recency_decay=resident_recency_decay,
             resident_capacity_blocks=resident_capacity_blocks,
-            balanced_camera_seeds=(resident_selection_policy == "topc_balanced"),
+            balanced_camera_seeds=(resident_selection_policy in _BALANCED_RESIDENT_POLICIES),
             balanced_seed_fraction=balanced_seed_fraction,
         )
     else:
@@ -379,6 +424,27 @@ def compute_paper_block_sets(
             recency_decay=resident_recency_decay,
         )
     return transition.to_dict()
+
+
+def resolve_next_resident_camera_ids(
+    *,
+    training_schedule,
+    iteration: int,
+    batch_size: int,
+    schedule_ordering: str,
+) -> Tuple[List[int], List[int]]:
+    """Resolve the next gradient and de-duplicated resident camera batches."""
+
+    _, next_batch = get_current_and_next_camera_batches(
+        training_schedule=training_schedule,
+        iteration=iteration,
+        batch_size=batch_size,
+        schedule_ordering=schedule_ordering,
+    )
+    next_s1_camera_ids = [int(camera_id) for camera_id in next_batch.batch_indices]
+
+    next_resident_camera_ids = list(dict.fromkeys(next_s1_camera_ids))
+    return next_s1_camera_ids, next_resident_camera_ids
 
 
 def plan_and_start_resident_prefetch(
@@ -399,18 +465,25 @@ def plan_and_start_resident_prefetch(
     active_block_reader,
     double_buffer,
 ) -> Dict[str, object]:
-    _, next_batch = get_current_and_next_camera_batches(
+    plan_start_ns = time.perf_counter_ns()
+    (
+        next_s1_camera_ids,
+        next_resident_camera_ids,
+    ) = resolve_next_resident_camera_ids(
         training_schedule=training_schedule,
         iteration=iteration,
         batch_size=batch_size,
         schedule_ordering=schedule_ordering,
     )
-    next_camera_ids = list(next_batch.batch_indices)
-    with torch.cuda.nvtx.range("Tide N+1: coarse culling"):
+    target_iteration = int(iteration) + int(batch_size)
+    cull_start_ns = time.perf_counter_ns()
+    with tide_range("tide.cull.block"):
         bounds_generation, next_camera_blocks = storage_adapter.get_visible_blocks_batch(
-            next_camera_ids
+            next_resident_camera_ids
         )
-    with torch.cuda.nvtx.range("Tide N+1: resident selection"):
+    cull_end_ns = time.perf_counter_ns()
+    selection_start_ns = time.perf_counter_ns()
+    with tide_range("tide.cpu.resident.select"):
         block_sets = compute_paper_block_sets(
             storage_adapter=storage_adapter,
             training_schedule=training_schedule,
@@ -425,22 +498,32 @@ def plan_and_start_resident_prefetch(
             resident_recency_decay=resident_recency_decay,
             resident_capacity_blocks=resident_capacity_blocks,
             balanced_seed_fraction=balanced_seed_fraction,
-            next_camera_ids_override=next_camera_ids,
+            next_camera_ids_override=next_resident_camera_ids,
             next_camera_blocks_override=next_camera_blocks,
         )
+    selection_end_ns = time.perf_counter_ns()
 
     stream_in_blocks = list(block_sets.get("stream_in_blocks", []))
     future_submitted = 0
+    hint_start_ns = time.perf_counter_ns()
     if active_block_reader is not None and stream_in_blocks:
-        with torch.cuda.nvtx.range("Tide N+1: cache hint"):
-            future_submitted = int(active_block_reader.hint_future(stream_in_blocks) or 0)
+        with tide_range("tide.cpu.cache.hint"):
+            future_submitted = int(
+                active_block_reader.hint_future(
+                    stream_in_blocks,
+                    target_iteration=target_iteration,
+                )
+                or 0
+            )
+    hint_end_ns = time.perf_counter_ns()
 
     prefetch_started = False
     next_resident_blocks = list(block_sets.get("next_resident_blocks", []))
+    buffer_submit_start_ns = time.perf_counter_ns()
     if active_block_reader is not None and next_resident_blocks:
-        with torch.cuda.nvtx.range("Tide N+1: launch materialization"):
+        with tide_range("tide.gpu.materialize"):
             double_buffer.start_prefetch(
-                iteration=iteration + batch_size,
+                iteration=target_iteration,
                 visible_block_ids=next_resident_blocks,
                 filters_global=[],
                 ram_cache={},
@@ -452,12 +535,32 @@ def plan_and_start_resident_prefetch(
                 before_target_reuse=storage_adapter.wait_for_pending_gpu_copies,
             )
         prefetch_started = True
+    buffer_submit_end_ns = time.perf_counter_ns()
+    plan_end_ns = time.perf_counter_ns()
 
     return {
         "block_sets": block_sets,
         "bounds_generation": bounds_generation,
+        "next_s1_camera_ids": next_s1_camera_ids,
+        "next_resident_camera_ids": next_resident_camera_ids,
         "future_submitted": future_submitted,
         "prefetch_started": prefetch_started,
+        "next_plan_metrics": {
+            "next_plan_target_iteration": target_iteration,
+            "next_plan_cull_ms": (cull_end_ns - cull_start_ns) / 1e6,
+            "next_plan_select_ms": (selection_end_ns - selection_start_ns) / 1e6,
+            "next_plan_hint_submit_ms": (hint_end_ns - hint_start_ns) / 1e6,
+            "next_plan_buffer_submit_ms": (
+                buffer_submit_end_ns - buffer_submit_start_ns
+            ) / 1e6,
+            "next_plan_service_ms": (plan_end_ns - plan_start_ns) / 1e6,
+        },
+        "next_plan_timeline": {
+            "cull": (cull_start_ns, cull_end_ns),
+            "select": (selection_start_ns, selection_end_ns),
+            "hint_submit": (hint_start_ns, hint_end_ns),
+            "buffer_submit": (buffer_submit_start_ns, buffer_submit_end_ns),
+        },
     }
 
 
@@ -507,10 +610,12 @@ def resolve_current_iteration_resident_blocks(
     current_camera_blocks: Optional[Dict[int, List[int]]] = None,
 ) -> Tuple[List[int], str]:
     policy = str(getattr(args, "paper_resident_selection_policy", "passthrough_active_set")).lower()
+    if policy == "topc":
+        policy = "topc_strict"
     requested_capacity = int(getattr(args, "paper_resident_capacity_blocks", -1))
     visible_set = set(int(b) for b in visible_block_ids if 0 <= int(b) < num_total_blocks)
 
-    if policy not in {"topc", "topc_strict", "topc_balanced"}:
+    if policy not in _TOPC_RESIDENT_POLICIES:
         return sorted(visible_set), "passthrough_active_set"
 
     expected = [
@@ -530,7 +635,7 @@ def resolve_current_iteration_resident_blocks(
         lambda_weight=float(getattr(args, "paper_resident_lambda", 0.7)),
         recency_decay=float(getattr(args, "paper_resident_recency_decay", 0.95)),
         resident_capacity_blocks=requested_capacity,
-        balanced_camera_seeds=(policy == "topc_balanced"),
+        balanced_camera_seeds=(policy in _BALANCED_RESIDENT_POLICIES),
         balanced_seed_fraction=float(getattr(args, "paper_balanced_seed_fraction", 1.0)),
     )
     return sorted(int(b) for b in transition.next_resident_blocks), "bootstrap_topc_over_k1"
@@ -599,12 +704,31 @@ def initialize_paper_mode_runtime_state(
     paper_optimizer_state_mode = str(
         getattr(args, "paper_optimizer_state_mode", "resident_blocks")
     ).lower()
-    if paper_optimizer_state_mode != "resident_blocks":
-        raise RuntimeError("Paper SSD release path requires --paper_optimizer_state_mode resident_blocks.")
+    if paper_optimizer_state_mode not in _GPU_RESIDENT_STATE_MODES:
+        raise RuntimeError(
+            "Paper SSD release path requires a resident optimizer state mode."
+        )
 
     gaussians._paper_optimizer_state_mode = paper_optimizer_state_mode
     gaussians._paper_optimizer_block_size = int(getattr(args, "gaussian_block_size", 4096))
     gaussians._paper_optimizer_backend = paper_optimizer_backend
+    resume_manifest = getattr(args, "_pure_ssd_resume_manifest", None)
+    gaussians._paper_optimizer_state_resume_manifest = (
+        resume_manifest.get("optimizer_state_manifest")
+        if isinstance(resume_manifest, dict)
+        else None
+    )
+    if paper_optimizer_state_mode == "resident_ssd_cache":
+        state_root = os.path.join(str(getattr(args, "model_path", "")), "optimizer_state_ssd")
+        distributed_context = getattr(args, "_tide_distributed_context", None)
+        if distributed_context is not None and distributed_context.enabled:
+            rank = int(distributed_context.rank)
+            state_root = os.path.join(state_root, f"rank_{rank}")
+        elif str(getattr(args, "tide_distributed_mode", "off")).lower() == "gaussian_sharded":
+            # Runtime unit tests and early initialization may not yet have a
+            # DistributedContext object; torchrun still exposes the rank.
+            state_root = os.path.join(state_root, f"rank_{int(os.environ.get('RANK', '0'))}")
+        gaussians._paper_optimizer_state_dir = state_root
     if not hasattr(gaussians, "_paper_pending_writeback"):
         gaussians._paper_pending_writeback = None
     if not hasattr(gaussians, "_paper_ab_runtime_stats"):
@@ -662,6 +786,96 @@ def log_batch_kt_metrics(
         f"resident_blocks={int(metrics['resident_blocks'])} "
         f"resident_intersection={int(metrics['resident_intersection'])} "
         f"resident_coverage={metrics['resident_coverage']:.4f}\n",
+        log_file=log_file,
+    )
+
+
+def log_paper_gaussian_projection_metrics(
+    *,
+    iteration: int,
+    num_cameras: int,
+    resident_gaussians: int,
+    camera_ids: torch.Tensor,
+    gaussian_ids: torch.Tensor,
+    log_file=None,
+) -> None:
+    """Log exact camera--Gaussian projection incidence for one resident batch.
+
+    ``calculate_filters(..., packed=True)`` emits one pair for every Gaussian
+    that survives projection culling in one camera.  The statistics here are
+    therefore computed *after* resident-set truncation, not from coarse K_t
+    block visibility.
+    """
+    if num_cameras <= 0:
+        return
+    if camera_ids.numel() != gaussian_ids.numel():
+        raise RuntimeError(
+            "Packed projection camera_ids and gaussian_ids must have the same length"
+        )
+
+    projection_pairs = int(gaussian_ids.numel())
+    image_counts = torch.bincount(camera_ids, minlength=num_cameras)
+
+    if projection_pairs == 0:
+        write_paper_phase1_log(
+            f"[PAPER GAUSSIAN PROJECTION METRICS] Iter {iteration}: "
+            f"cameras={num_cameras} resident_gaussians={resident_gaussians} "
+            "projection_pairs=0 projected_gaussians=0 "
+            "gaussian_views_mean=0.000 gaussian_views_p50=0 gaussian_views_p95=0 "
+            "gaussian_multiview_fraction=0.000 image_gaussians_mean=0.000 "
+            "image_gaussians_p50=0 image_gaussians_p95=0 "
+            "image_gaussians_min=0 image_gaussians_max=0 gaussian_view_hist=empty\n",
+            log_file=log_file,
+        )
+        return
+
+    # Gaussian ids are compact local ids in [0, resident_gaussians).  A
+    # bincount is considerably lighter than sorting all projection pairs with
+    # torch.unique on a billion-Gaussian run.
+    per_gaussian_views = torch.bincount(
+        gaussian_ids, minlength=resident_gaussians
+    )
+    gaussian_view_hist = torch.bincount(
+        per_gaussian_views, minlength=num_cameras + 1
+    )
+    projected_gaussians = resident_gaussians - int(gaussian_view_hist[0].item())
+
+    def _quantile(values: torch.Tensor, quantile: float) -> int:
+        ordered = torch.sort(values).values
+        index = min(
+            int(math.ceil(float(quantile) * int(ordered.numel()))) - 1,
+            int(ordered.numel()) - 1,
+        )
+        return int(ordered[max(index, 0)].item())
+
+    def _positive_hist_quantile(quantile: float) -> int:
+        cumulative = torch.cumsum(gaussian_view_hist[1:], dim=0)
+        rank = max(1, int(math.ceil(float(quantile) * projected_gaussians)))
+        return int(torch.nonzero(cumulative >= rank, as_tuple=False)[0].item()) + 1
+
+    view_hist_values = gaussian_view_hist.cpu().tolist()
+    view_hist = ";".join(
+        f"{views}:{count}"
+        for views, count in enumerate(view_hist_values[1:], start=1)
+        if count > 0
+    )
+    multiview_fraction = float(sum(view_hist_values[2:])) / float(projected_gaussians)
+    image_mean = float(projection_pairs) / float(num_cameras)
+    gaussian_view_mean = float(projection_pairs) / float(projected_gaussians)
+    write_paper_phase1_log(
+        f"[PAPER GAUSSIAN PROJECTION METRICS] Iter {iteration}: "
+        f"cameras={num_cameras} resident_gaussians={resident_gaussians} "
+        f"projection_pairs={projection_pairs} projected_gaussians={projected_gaussians} "
+        f"gaussian_views_mean={gaussian_view_mean:.3f} "
+        f"gaussian_views_p50={_positive_hist_quantile(0.50)} "
+        f"gaussian_views_p95={_positive_hist_quantile(0.95)} "
+        f"gaussian_multiview_fraction={multiview_fraction:.3f} "
+        f"image_gaussians_mean={image_mean:.3f} "
+        f"image_gaussians_p50={_quantile(image_counts, 0.50)} "
+        f"image_gaussians_p95={_quantile(image_counts, 0.95)} "
+        f"image_gaussians_min={int(image_counts.min().item())} "
+        f"image_gaussians_max={int(image_counts.max().item())} "
+        f"gaussian_view_hist={view_hist}\n",
         log_file=log_file,
     )
 
@@ -724,7 +938,7 @@ def log_paper_block_sets(
         log_file=log_file,
     )
 
-    if resident_selection_policy in {"topc", "topc_strict", "topc_balanced"}:
+    if resident_selection_policy in _TOPC_RESIDENT_POLICIES:
         coverage_desc = f"{next_active_coverage}/{len(next_blocks)}" if next_blocks else "0/0"
         camera_coverage_desc = (
             f"{next_camera_coverage}/{next_camera_total}"
@@ -755,14 +969,14 @@ def log_paper_block_sets(
                 f"[PAPER WORKING SET] Cameras_t+1 (first 8): {next_camera_ids[:8]}\n",
                 log_file=log_file,
             )
-        if resident_selection_policy == "topc":
+        if resident_selection_policy in _TOPC_RESIDENT_POLICIES:
             write_paper_phase1_log(
-                "[PAPER RESIDENT SET] P2 TopC policy enabled: Eq.(5) scores candidate blocks in C_t = R_t ∪ K_t+1 and keeps the highest-scoring blocks under the configured resident capacity. When capacity is smaller than |K_t+1|, a camera-balanced seed pass first spreads the bounded resident set across cameras, then remaining slots follow the global TopC ranking.\n",
+                "[PAPER RESIDENT SET] Active-first TopC: keep all next-active blocks when they fit, then fill spare slots from old resident blocks by Eq.(5) score. When next-active exceeds capacity, select only within next-active; topc_balanced uses camera-balanced seeds before score ranking, while topc_strict uses score ranking alone.\n",
                 log_file=log_file,
             )
         else:
             write_paper_phase1_log(
-                "[PAPER RESIDENT SET] P1 passthrough policy enabled: R_t follows the current active set and R_t+1 follows the next active set until scoring/TopC is introduced.\n",
+                "[PAPER RESIDENT SET] Uncapped passthrough policy enabled: resident sets follow the active sets.\n",
                 log_file=log_file,
             )
 
@@ -839,6 +1053,12 @@ def snapshot_paper_warm_layer_metrics(storage_adapter) -> Optional[Dict[str, flo
             "cache_future_queue": int(cache_stats.get("future_prefetch_queue_size", cache_stats.get("future_queue_size", 0))),
             "cache_future_pending": int(cache_stats.get("future_prefetch_pending", cache_stats.get("future_pending_blocks", 0))),
             "ram_usage_mb": float(cache_stats.get("ram_usage_mb", 0.0)),
+            "flushing_ram_usage_mb": float(
+                cache_stats.get("flushing_ram_usage_mb", 0.0)
+            ),
+            "managed_ram_usage_mb": float(
+                cache_stats.get("managed_ram_usage_mb", 0.0)
+            ),
             "max_ram_mb": float(cache_stats.get("max_ram_mb", 0.0)),
         })
 
@@ -884,7 +1104,10 @@ def log_paper_warm_layer_metrics(storage_adapter, iteration: int, stage: str, lo
         f"hit_rate={metrics.get('hit_rate', 0.0) * 100.0:.1f}% "
         f"async_flush_req={metrics.get('async_flush_requests', 0)} "
         f"flush_drops={metrics.get('flush_queue_drops', 0)} "
-        f"ram={metrics.get('ram_usage_mb', 0.0):.1f}/{metrics.get('max_ram_mb', 0.0):.1f}MB\n",
+        f"ram_resident={metrics.get('ram_usage_mb', 0.0):.1f}MB "
+        f"ram_flushing={metrics.get('flushing_ram_usage_mb', 0.0):.1f}MB "
+        f"ram_managed={metrics.get('managed_ram_usage_mb', 0.0):.1f}/"
+        f"{metrics.get('max_ram_mb', 0.0):.1f}MB\n",
         log_file=log_file,
     )
     write_paper_phase1_log(
@@ -948,6 +1171,8 @@ def activate_paper_prefetched_buffer(
             block_len = end_idx - start_idx
             manager.block_to_gpu_slice[block_id] = slice(offset, offset + block_len)
             offset += block_len
+
+    manager.bump_layout_version()
 
     num_gaussians = (
         int(active_buffer.local_to_global_idx.numel())
@@ -1371,7 +1596,7 @@ def apply_paper_writeback_payload(
     materialize_updated_blocks_from_cpu_views_fn: Callable,
     get_double_buffer_gpu_fn: Callable,
 ) -> Tuple[int, int, int, int]:
-    _ = payload_iteration, current_iteration
+    _ = current_iteration
 
     use_direct_gpu_path = (
         original_xyz is None
@@ -1385,7 +1610,7 @@ def apply_paper_writeback_payload(
     ready_omega = 0
     copied_omega = 0
     if use_direct_gpu_path and len(omega_blocks) > 0:
-        with torch.cuda.nvtx.range("Tide writeback: Omega handoff"):
+        with tide_range("tide.gpu.materialize"):
             double_buffer = get_double_buffer_gpu_fn(
                 num_total=total_n_gaussians,
                 block_size=args.gaussian_block_size,
@@ -1402,12 +1627,13 @@ def apply_paper_writeback_payload(
         return 0, ready_omega, copied_omega, 0
 
     if use_direct_gpu_path:
-        with torch.cuda.nvtx.range("Tide writeback: pack and enqueue D2H"):
+        with tide_range("tide.gpu.writeback.d2h"):
             writeback_payload = build_updated_blocks_dict_from_gpu_fn(
                 updated_block_ids=updated_block_ids,
                 total_n_gaussians=total_n_gaussians,
                 block_size=args.gaussian_block_size,
                 gpu_working_set_manager=gpu_working_set_manager,
+                origin_iteration=payload_iteration,
             )
     else:
         if gpu_working_set_manager is not None and len(updated_block_ids) > 0:
@@ -1424,7 +1650,7 @@ def apply_paper_writeback_payload(
                 original_features_rest=original_features_rest,
             )
 
-        with torch.cuda.nvtx.range("Tide writeback: materialize CPU payload"):
+        with tide_range("tide.cpu.writeback.pack"):
             writeback_payload = materialize_updated_blocks_from_cpu_views_fn(
                 updated_block_ids=updated_block_ids,
                 total_n_gaussians=total_n_gaussians,
@@ -1453,19 +1679,18 @@ def apply_paper_writeback_payload(
 
     omega_count = len(set(int(block_id) for block_id in omega_blocks))
     if callable(pending_writeback) and ready_omega == omega_count:
-        with torch.cuda.nvtx.range("Tide writeback: submit async cache commit"):
-            staged_writeback_blocks = storage_adapter.submit_cache_writeback(
-                writeback_payload,
-                bounds_managed_externally=True,
-            )
+        staged_writeback_blocks = storage_adapter.submit_cache_writeback(
+            writeback_payload,
+            bounds_managed_externally=True,
+        )
         return staged_writeback_blocks, ready_omega, copied_omega, len(updated_block_ids)
 
-    with torch.cuda.nvtx.range("Tide writeback: wait D2H"):
+    with tide_range("tide.wait.gpu_writeback"):
         updated_blocks_dict = (
             pending_writeback() if callable(pending_writeback) else writeback_payload
         )
     try:
-        with torch.cuda.nvtx.range("Tide writeback: commit CPU cache"):
+        with tide_range("tide.cpu.writeback.commit"):
             staged_writeback_blocks = storage_adapter.sync_cache_from_cpu_views(
                 updated_blocks_dict,
                 refresh_bounds=False,
@@ -1476,24 +1701,16 @@ def apply_paper_writeback_payload(
             release_writeback()
 
     if len(omega_blocks) > 0 and ready_omega != len(set(omega_blocks)):
-        omega_refresh_blocks = {
-            block_id: updated_blocks_dict[block_id]
-            for block_id in omega_blocks
-            if block_id in updated_blocks_dict
-        }
-        missing_omega_blocks = [
-            block_id for block_id in omega_blocks
-            if block_id not in omega_refresh_blocks
-        ]
-        if missing_omega_blocks:
-            omega_refresh_blocks.update(storage_adapter.cache.prefetch(missing_omega_blocks))
+        # Cache commit owns independent copies; released staging may already
+        # belong to the next D2H generation when refresh queues its H2D.
+        omega_refresh_blocks = storage_adapter.cache.prefetch(omega_blocks)
 
         double_buffer = get_double_buffer_gpu_fn(
             num_total=total_n_gaussians,
             block_size=args.gaussian_block_size,
             device="cuda",
         )
-        with torch.cuda.nvtx.range("Tide writeback: fallback Omega refresh"):
+        with tide_range("tide.gpu.materialize"):
             ready_omega = double_buffer.refresh_blocks_from_block_cache(
                 block_cache=omega_refresh_blocks,
                 block_ids=omega_blocks,
@@ -1551,34 +1768,6 @@ def collect_paper_updated_block_ids(
     )
 
 
-def log_paper_perf_profile(
-    *,
-    iteration: int,
-    perf_times: Dict[str, float],
-    log_file,
-    storage_adapter=None,
-) -> None:
-    def _dt(start: str, end: str) -> float:
-        iter_start = perf_times["iter_start"]
-        return (perf_times.get(end, iter_start) - perf_times.get(start, iter_start)) * 1000.0
-
-    perf_message = (
-        f"[PERF] Iter {iteration}: "
-        f"setup={_dt('iter_start','stage1_setup_done'):.0f}ms  "
-        f"ssd_cull+load={_dt('stage1_setup_done','stage1_5_ssd_done'):.0f}ms  "
-        f"gauss_cull={_dt('stage1_5_ssd_done','stage2_3_culling_done'):.0f}ms  "
-        f"train={_dt('stage2_3_culling_done','stage4_train_done'):.0f}ms  "
-        f"optim={_dt('stage5_optim_start','stage5_optim_done'):.0f}ms  "
-        f"writeback={_dt('stage5_optim_done','stage5_writeback_done'):.0f}ms  "
-        f"cuda_sync={_dt('stage5_writeback_done','stage5_sync_done'):.0f}ms  "
-        f"cleanup={_dt('stage5_sync_done','iter_end'):.0f}ms  "
-        f"TOTAL={_dt('iter_start','iter_end'):.0f}ms\n"
-    )
-    log_file.write(perf_message)
-    write_paper_phase1_log(perf_message, log_file=None)
-    log_paper_warm_layer_metrics(storage_adapter, iteration, "perf", log_file=log_file)
-
-
 def load_paper_stage1_working_set(
     *,
     gaussians,
@@ -1609,12 +1798,14 @@ def load_paper_stage1_working_set(
             block_size=args.gaussian_block_size,
             device="cuda",
         )
-        with torch.cuda.nvtx.range("Tide activation: wait N+1 preparation"):
+        prefetch_wait_start_ns = time.perf_counter_ns()
+        with tide_range("tide.wait.prefetch"):
             prefetch_ready = double_buffer.wait_for_prefetch(iteration)
+        prefetch_wait_ms = (time.perf_counter_ns() - prefetch_wait_start_ns) / 1e6
         if prefetch_ready:
-            with torch.cuda.nvtx.range("Tide activation: persistent slot update"):
+            with tide_range("tide.gpu.materialize"):
                 double_buffer.swap_buffers()
-            with torch.cuda.nvtx.range("Tide activation: bind resident buffer"):
+            with tide_range("tide.gpu.materialize"):
                 gpu_tensors, retention_stats = activate_paper_prefetched_buffer(
                     gaussians,
                     double_buffer,
@@ -1622,6 +1813,8 @@ def load_paper_stage1_working_set(
                 )
             used_prefetch_buffer = True
             load_source = "prefetched_ab_buffer"
+            retention_stats = dict(retention_stats or {})
+            retention_stats["prefetch_buffer_wait_ms"] = prefetch_wait_ms
             gaussians._paper_ab_runtime_stats["prefetch_hits"] += 1
             if should_log:
                 log_ab_buffer_activation(
@@ -1653,7 +1846,7 @@ def load_paper_stage1_working_set(
 
     sync_visible_block_ids = visible_block_ids
     total_blocks_estimate = (total_n_gaussians + args.gaussian_block_size - 1) // args.gaussian_block_size
-    with torch.cuda.nvtx.range("Tide activation: synchronous resident planning"):
+    with tide_range("tide.cpu.resident.select"):
         r_t_blocks, r_t_source = resolve_current_iteration_resident_blocks_fn(
             gaussians=gaussians,
             args=args,
@@ -1677,7 +1870,7 @@ def load_paper_stage1_working_set(
         r_t_blocks = r_t_blocks_restricted
 
     policy = str(getattr(args, "paper_resident_selection_policy", "passthrough_active_set")).lower()
-    if policy in {"topc", "topc_strict", "topc_balanced"} and r_t_blocks:
+    if policy in _TOPC_RESIDENT_POLICIES and r_t_blocks:
         sync_visible_block_ids = r_t_blocks
         load_source = f"sync_resident_set({r_t_source})"
         if should_log:
@@ -1697,7 +1890,7 @@ def load_paper_stage1_working_set(
         )
 
     active_block_reader = getattr(gaussians, "_block_reader", None)
-    with torch.cuda.nvtx.range("Tide activation: synchronous materialization"):
+    with tide_range("tide.gpu.materialize"):
         gpu_tensors, retention_stats = gaussians.gpu_working_set_manager.load_visible_blocks_with_retention(
             visible_block_ids=sync_visible_block_ids,
             active_blocks_ram=active_blocks_ram,
@@ -1711,6 +1904,8 @@ def load_paper_stage1_working_set(
         )
     if load_source is None:
         load_source = "sync_ram_to_gpu"
+    retention_stats = dict(retention_stats or {})
+    retention_stats.setdefault("prefetch_buffer_wait_ms", prefetch_wait_ms if training_schedule is not None else 0.0)
     return gpu_tensors, retention_stats, used_prefetch_buffer, load_source
 
 
@@ -1723,17 +1918,29 @@ def configure_gpu_resident_optimizer_state(
     get_gpu_resident_optimizer_fn: Callable,
     log_file=None,
 ) -> None:
-    if getattr(gaussians, "_paper_optimizer_state_mode", "full_cpu") != "resident_blocks":
+    if getattr(gaussians, "_paper_optimizer_state_mode", "full_cpu") not in _GPU_RESIDENT_STATE_MODES:
         return
     if args.stop_update_param:
         return
 
     resident_state_optimizer = get_gpu_resident_optimizer_fn(gaussians, args.bsz)
-    resident_state_optimizer.set_resident_blocks(actual_current_resident_blocks)
+    resident_state_optimizer.set_resident_blocks(
+        actual_current_resident_blocks, defer_restore_wait=True
+    )
     if iteration == 1:
+        optimizer_label = (
+            "Adam"
+        )
+        state_message = {
+            "resident_cpu_cache": "evicted Adam state is retained in the CPU cache.",
+            "resident_ssd_cache": "evicted Adam state follows the Gaussian CPU cache and writes to SSD only after CPU eviction.",
+        }.get(
+            getattr(gaussians, "_paper_optimizer_state_mode", ""),
+            "optimizer state exists only for resident blocks on GPU and cold-restarts on block re-admission.",
+        )
         write_paper_phase1_log(
-            "[PAPER OPTIMIZER STATE] gpu_resident backend enabled: optimizer moments "
-            "exist only for resident blocks on GPU and cold-restart on block re-admission.\n",
+            f"[PAPER OPTIMIZER STATE] gpu_resident {optimizer_label} enabled: "
+            f"{state_message}\n",
             log_file=log_file,
         )
 
@@ -1747,48 +1954,50 @@ def run_gpu_resident_adam_step(
     sparse_visibility_indices,
     sparse_grad_local_ids,
     sparse_grad_components,
+    optimizer_step: Optional[int] = None,
     get_gpu_resident_optimizer_fn: Callable,
     ensure_local_to_global_mapping_fn: Callable,
     log_prefix: str = "[PAPER SSD MODE]",
     log_file=None,
 ) -> Dict[str, Any]:
+    algorithm = str(getattr(args, "paper_optimizer_algorithm", "adam")).lower()
+    if algorithm != "adam":
+        raise RuntimeError(f"Unsupported resident optimizer algorithm: {algorithm!r}")
+    optimizer_label = "Adam"
     write_paper_phase1_log(
-        f"{log_prefix} Using GPU resident Adam for optimization\n",
+        f"{log_prefix} Using GPU resident {optimizer_label} for optimization\n",
         log_file=log_file,
     )
     if args.stop_update_param:
         return {}
 
-    torch.cuda.nvtx.range_push("Paper SSD: GPU Resident Adam")
-    try:
-        gpu_resident_optimizer = get_gpu_resident_optimizer_fn(gaussians, args.bsz)
-        optimizer_updated_global_indices = sparse_visibility_indices
-        if optimizer_updated_global_indices is None and sparse_grad_local_ids is not None:
-            local_to_global = ensure_local_to_global_mapping_fn(
-                gaussians,
-                total_n_gaussians,
-                log_file=log_file,
-                context=f"gpu_resident_optimizer_iter_{iteration}",
-            )
-            optimizer_updated_global_indices = local_to_global[sparse_grad_local_ids].cpu()
-        _ = optimizer_updated_global_indices
+    gpu_resident_optimizer = get_gpu_resident_optimizer_fn(gaussians, args.bsz)
+    optimizer_updated_global_indices = sparse_visibility_indices
+    if optimizer_updated_global_indices is None and sparse_grad_local_ids is not None:
+        local_to_global = ensure_local_to_global_mapping_fn(
+            gaussians,
+            total_n_gaussians,
+            log_file=log_file,
+            context=f"gpu_resident_optimizer_iter_{iteration}",
+        )
+        optimizer_updated_global_indices = local_to_global[sparse_grad_local_ids].cpu()
+    _ = optimizer_updated_global_indices
 
+    with tide_range("tide.gpu.optimizer.update"):
         step_stats = gpu_resident_optimizer.step(
             iteration=iteration,
             gaussians=gaussians,
             sparse_grad_local_ids=sparse_grad_local_ids,
             sparse_grad_components=sparse_grad_components,
         )
-        gaussians._paper_last_gpu_optimizer_step = dict(step_stats)
-        write_paper_phase1_log(
-            f"{log_prefix} GPU resident Adam updated {step_stats['touched_rows']} rows "
-            f"across {step_stats['updated_blocks']} resident blocks "
-            f"(cold_rows={step_stats['cold_rows']})\n",
-            log_file=log_file,
-        )
-        return dict(step_stats)
-    finally:
-        torch.cuda.nvtx.range_pop()
+    gaussians._paper_last_gpu_optimizer_step = dict(step_stats)
+    write_paper_phase1_log(
+        f"{log_prefix} GPU resident {optimizer_label} updated {step_stats['touched_rows']} rows "
+        f"across {step_stats['updated_blocks']} resident blocks "
+        f"(cold_rows={step_stats['cold_rows']})\n",
+        log_file=log_file,
+    )
+    return dict(step_stats)
 
 
 def train_tide_batch(
@@ -1803,6 +2012,11 @@ def train_tide_batch(
     perm_generator,
     storage_adapter,
     training_schedule,
+    distributed_plan=None,
+    distributed_context=None,
+    optimizer_step=None,
+    phase_clock=None,
+    metrics_holder=None,
 ):
     """Train one batch through the TideGS out-of-core engine."""
     args = getattr(gaussians, "args", None)
@@ -1818,6 +2032,24 @@ def train_tide_batch(
         raise RuntimeError("Pure SSD/Tide release path requires storage_adapter.execution_mode == 'paper'.")
     if training_schedule is None:
         raise RuntimeError("Pure SSD/Tide release path requires a camera training schedule.")
+
+    if str(getattr(args, "tide_distributed_mode", "off")).lower() == "gaussian_sharded":
+        if distributed_plan is None or distributed_context is None:
+            raise RuntimeError("Distributed TideGS requires a batch plan and distributed context")
+        from .distributed_engine import train_distributed_tide_batch
+
+        return train_distributed_tide_batch(
+            gaussians=gaussians,
+            scene=scene,
+            batched_cameras=batched_cameras,
+            background=background,
+            storage_adapter=storage_adapter,
+            plan=distributed_plan,
+            context=distributed_context,
+            optimizer_step=optimizer_step,
+            phase_clock=phase_clock,
+            metrics_holder=metrics_holder,
+        )
 
     # Keep this import lazy while engine.py remains the shared execution core.
     # engine.py imports this module for TideGS helpers, so a module-level import
@@ -1835,4 +2067,5 @@ def train_tide_batch(
         perm_generator,
         storage_adapter=storage_adapter,
         training_schedule=training_schedule,
+        optimizer_step=optimizer_step,
     )

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <iostream>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
+#include <c10/cuda/CUDAException.h>
 
 namespace cg = cooperative_groups;
 
@@ -29,7 +31,8 @@ namespace cg = cooperative_groups;
 
 // convolution scratchpad size
 #define CX (BX)
-#define CCX (BX + 0)
+// Convolution helpers address columns threadIdx.x + 5 (5..36).
+#define CCX (BX + 5)
 #define CY (BY + 10)
 
 
@@ -365,6 +368,17 @@ __global__ void fusedssim_backwardCUDA(
   }
 }
 
+namespace {
+void check_ssim_tensor(const torch::Tensor& tensor, const char* name,
+                       const torch::Tensor& reference) {
+  TORCH_CHECK(tensor.is_cuda(), name, " must be a CUDA tensor");
+  TORCH_CHECK(tensor.scalar_type() == at::kFloat, name, " must have dtype float32");
+  TORCH_CHECK(tensor.dim() == 4, name, " must be 4D [B, C, H, W]");
+  TORCH_CHECK(tensor.device() == reference.device(), name, " must be on img1's device");
+  TORCH_CHECK(tensor.sizes() == reference.sizes(), name, " must have img1's shape");
+}
+}  // namespace
+
 std::tuple<torch::Tensor,torch::Tensor,torch::Tensor,torch::Tensor>
 fusedssim(
   float C1,
@@ -374,7 +388,25 @@ fusedssim(
   bool train
 )
 {
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(img1));
+  check_ssim_tensor(img1, "img1", img1);
+  check_ssim_tensor(img2, "img2", img1);
+  const c10::cuda::CUDAGuard device_guard(img1.device());
+  const auto stream = c10::cuda::getCurrentCUDAStream(img1.get_device());
+
+  auto target = torch::empty_like(img1, torch::MemoryFormat::Contiguous);
+  auto dm_dmu1 = train
+      ? torch::empty_like(img1, torch::MemoryFormat::Contiguous)
+      : torch::empty({0}, img1.options());
+  auto dm_dsigma1_sq = train
+      ? torch::empty_like(img1, torch::MemoryFormat::Contiguous) : dm_dmu1;
+  auto dm_dsigma12 = train
+      ? torch::empty_like(img1, torch::MemoryFormat::Contiguous) : dm_dmu1;
+  if (img1.numel() == 0) {
+    return std::make_tuple(target, dm_dmu1, dm_dsigma1_sq, dm_dsigma12);
+  }
+
+  auto img1_c = img1.contiguous();
+  auto img2_c = img2.contiguous();
   int B = img1.size(0);
   int CH = img1.size(1);
   int H = img1.size(2);
@@ -382,23 +414,20 @@ fusedssim(
   dim3 grid((W + BX - 1) / BX, (H + BY - 1) / BY, B);
   dim3 block(BX, BY, 1);
 
-  torch::Tensor target = torch::empty_like(img1).contiguous();
-  torch::Tensor dm_dmu1 = train ? torch::empty_like(img1).contiguous() : torch::empty(0);
-  torch::Tensor dm_dsigma1_sq = train ? torch::empty_like(img1).contiguous() : torch::empty(0);
-  torch::Tensor dm_dsigma12 = train ? torch::empty_like(img1).contiguous() : torch::empty(0);
-  fusedssimCUDA<<<grid,block>>>(
+  fusedssimCUDA<<<grid,block,0,stream>>>(
     H,
     W,
     CH,
     C1,
     C2,
-    img1.contiguous().data<float>(),
-    img2.contiguous().data<float>(),
-    target.contiguous().data<float>(),
-    dm_dmu1.contiguous().data<float>(),
-    dm_dsigma1_sq.contiguous().data<float>(),
-    dm_dsigma12.contiguous().data<float>()
+    img1_c.data_ptr<float>(),
+    img2_c.data_ptr<float>(),
+    target.data_ptr<float>(),
+    train ? dm_dmu1.data_ptr<float>() : nullptr,
+    train ? dm_dsigma1_sq.data_ptr<float>() : nullptr,
+    train ? dm_dsigma12.data_ptr<float>() : nullptr
   );
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return std::make_tuple(target, dm_dmu1, dm_dsigma1_sq, dm_dsigma12);
 }
@@ -415,30 +444,49 @@ fusedssim_backward(
   torch::Tensor &dm_dsigma12
 )
 {
-  const at::cuda::OptionalCUDAGuard device_guard(device_of(img1));
+  check_ssim_tensor(img1, "img1", img1);
+  check_ssim_tensor(img2, "img2", img1);
+  check_ssim_tensor(dL_dmap, "dL_dmap", img1);
+  check_ssim_tensor(dm_dmu1, "dm_dmu1", img1);
+  check_ssim_tensor(dm_dsigma1_sq, "dm_dsigma1_sq", img1);
+  check_ssim_tensor(dm_dsigma12, "dm_dsigma12", img1);
+  const c10::cuda::CUDAGuard device_guard(img1.device());
+  const auto stream = c10::cuda::getCurrentCUDAStream(img1.get_device());
+
+  auto dL_dimg1 = torch::empty_like(img1, torch::MemoryFormat::Contiguous);
+  if (img1.numel() == 0) {
+    return dL_dimg1;
+  }
+
+  auto img1_c = img1.contiguous();
+  auto img2_c = img2.contiguous();
+  // mean().backward() can supply a zero-stride expand view: materialize it.
+  auto dL_dmap_c = dL_dmap.contiguous();
+  auto dm_dmu1_c = dm_dmu1.contiguous();
+  auto dm_dsigma1_sq_c = dm_dsigma1_sq.contiguous();
+  auto dm_dsigma12_c = dm_dsigma12.contiguous();
   int B = img1.size(0);
   int CH = img1.size(1);
   int H = img1.size(2);
   int W = img1.size(3);
 
-  torch::Tensor dL_dimg1 = torch::empty_like(img1).contiguous();
-
   dim3 grid((W + BX - 1) / BX, (H + BY - 1) / BY, B);
   dim3 block(BX, BY, 1);
-  fusedssim_backwardCUDA<<<grid,block>>>(
+  fusedssim_backwardCUDA<<<grid,block,0,stream>>>(
     H,
     W,
     CH,
     C1,
     C2,
-    img1.contiguous().data<float>(),
-    img2.contiguous().data<float>(),
-    dL_dmap.contiguous().data<float>(),
-    dL_dimg1.contiguous().data<float>(),
-    dm_dmu1.contiguous().data<float>(),
-    dm_dsigma1_sq.contiguous().data<float>(),
-    dm_dsigma12.contiguous().data<float>()
+    img1_c.data_ptr<float>(),
+    img2_c.data_ptr<float>(),
+    dL_dmap_c.data_ptr<float>(),
+    dL_dimg1.data_ptr<float>(),
+    dm_dmu1_c.data_ptr<float>(),
+    dm_dsigma1_sq_c.data_ptr<float>(),
+    dm_dsigma12_c.data_ptr<float>()
   );
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   return dL_dimg1;
 }

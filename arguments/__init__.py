@@ -14,9 +14,11 @@
 #
 
 from argparse import ArgumentParser, Namespace
+import math
 import sys
 import os
 import utils.general_utils as utils
+from utils.pipeline_mode import normalize_pipeline_mode
 
 
 class GroupParams:
@@ -43,7 +45,13 @@ class ParamGroup:
                         "--" + key, ("-" + key[0:1]), default=value, type=t
                     )
             else:
-                if t == bool:
+                if key == "tide_forward_pipeline":
+                    group.add_argument(
+                        "--" + key, default=value, type=normalize_pipeline_mode,
+                        choices=("off", "micro"),
+                        help="TideGS Micro Pipeline mode (legacy pc1 is accepted as micro)",
+                    )
+                elif t == bool:
                     group.add_argument("--" + key, default=value, action="store_true")
                 elif t == list:
                     type_to_use = int
@@ -191,25 +199,64 @@ class AuxiliaryParams(ParamGroup):
         self.max_ram_gb = 32.0
         self.num_clusters = 64
         self.visualize_ssd_schedule = False  # Generate TSP schedule visualization
-        self.ssd_schedule_ordering = "trajectory"  # {trajectory, shuffle}
-        self.tide_storage_max_patch_files = 16  # Compact append-only deltas at this file count
+        self.ssd_schedule_ordering = "trajectory"  # {trajectory, shuffle, microbatch_shuffle}
+        self.tide_trajectory_start_offset = 0  # Canonical TSP position used as the in-memory schedule start
+        self.tide_storage_mode = "inplace"  # inplace fixed slots; append for controlled comparison
+        self.tide_storage_max_patch_files = 32  # Legacy idle-compaction high watermark
         self.tide_storage_max_patch_gb = 64.0  # Compact after this much stale delta data accumulates
-        self.tide_storage_min_free_gb = 64.0  # Refuse writes that consume this reserve
+        self.tide_storage_compaction_batch_files = 4  # Oldest patches merged per maintenance pass
+        self.tide_storage_idle_compaction_seconds = 0.0  # Legacy idle maintenance; disabled by default
+        self.tide_storage_compaction_interval_iterations = 5000
+        self.tide_storage_compaction_target_patch_files = 8
+        self.tide_storage_compaction_rank_concurrency = 2
         self.pure_ssd_schedule_cache_dir = ""  # Optional persistent cache for pure SSD camera TSP schedules
         self.pure_ssd_disable_schedule_cache = False  # Disable pure SSD camera schedule cache
         self.enable_hotspot_retention = True  # Enable GPU hotspot retention to reduce RAM→GPU bandwidth
         self.ssd_execution_mode = "fast_ram"  # {fast_ram, paper}; TideGS routes reads through the SSD→RAM cache path
         self.paper_optimizer_deferred_mode = "off"  # {off, same_iter, cross_iter}; optimizer/writeback defer mode
-        self.paper_resident_selection_policy = "topc_balanced"  # {passthrough_active_set, topc_strict, topc_balanced}; resident-set selection policy
+        self.paper_resident_selection_policy = "topc_balanced"  # {passthrough_active_set, topc_strict, topc_balanced}
         self.paper_resident_lambda = 0.3  # Eq.(5) mixing weight for next-step usefulness vs. recency
         self.paper_resident_recency_decay = 0.95  # multiplicative aging factor for resident recency
         self.paper_balanced_seed_fraction = 0.25  # topc_balanced camera-seed capacity fraction
-        self.paper_resident_capacity_blocks = 2048  # resident capacity in blocks
-        self.paper_optimizer_state_mode = "full_cpu"  # {full_cpu, resident_blocks}; optimizer-state placement
+        self.paper_resident_capacity_blocks = 2048  # Global cap in distributed mode
+        self.paper_optimizer_state_mode = "full_cpu"  # {full_cpu, resident_blocks, resident_cpu_cache, resident_ssd_cache}; optimizer-state placement
+        self.paper_optimizer_state_extent = True  # resident_ssd_cache: store Adam state as a paired patch extent
+        self.paper_optimizer_state_quantization = "off"  # {off, int8}; fixed checked-in codebook
+        self.paper_optimizer_state_quant_tile_size = 512
         self.paper_optimizer_backend = "cpu"  # {cpu, gpu_resident}; optimizer update backend
+        self.paper_optimizer_algorithm = "adam"
         self.paper_block_reader_backend = "auto"  # {auto, unified_params, tiered_cache}; source for per-iteration block reads
         self.paper_free_unified_params = False  # release _unified_params after init to unlock >100GB scenes; requires paper_block_reader_backend != unified_params and paper_optimizer_backend=gpu_resident
         self.paper_debug_logging = False  # Enable verbose TideGS diagnostics for development runs
+        self.tide_distributed_mode = "off"  # {off, gaussian_sharded}; explicit torchrun mode
+        self.tide_async_plan = False  # overlap distributed N+1 plan/SSD hint with current training
+        self.tide_plan_process = False  # isolate the rank-zero CPU preview
+        self.tide_batched_camera_matrices = False  # pack camera cache misses by dtype
+        self.tide_camera_assignment = "equal"  # {equal, gaussian_balanced}; camera identity placement
+        self.finalize_plan = False  # Full replan on visibility changes only for passthrough_active_set
+        self.tide_camera_microbatch = 4  # Cameras rendered per distributed gsplat call
+        self.tide_owner_balance_samples = 256  # Legacy compatibility; stable round-robin ignores it
+        self.tide_summary_metrics = False  # Buffered distributed batch summaries, no timeline
+        self.tide_scaling_diag = False  # In-memory host diagnosis, exported after training
+        self.tide_detailed_metrics = False  # Write per-rank/global batch and I/O metrics
+        self.tide_light_timeline = False  # Keep batch/I/O metrics without per-stage GPU timeline events
+        self.tide_grad_zero_metrics = False  # Profile exact/near-zero gradients after projection cull
+        self.tide_grad_zero_metrics_interval = 1  # Profile every N optimizer steps; 1 means every batch
+        self.tide_partial_grad_metrics = False  # Profile receive-side partial Gaussian gradients
+        self.tide_grad_near_zero_threshold = 1e-8  # Primary threshold for per-Gaussian near-zero histograms
+        self.tide_grad_sample_rows = 8192  # Raw-gradient rows per rank/batch; 0 disables, -1 records every survivor
+        self.tide_grad_stats_chunk_rows = 262144  # Bound temporary memory while scanning gradient rows
+        self.tide_tile_contribution_mode = "off"  # {off, profile, apply}; tile-level alpha visibility filter
+        self.tide_tile_alpha_threshold = 1.0 / 255.0  # Match gsplat's per-pixel alpha cutoff
+        self.tide_force_active_sh_degree = -1  # Diagnostic override in [-1, sh_degree]; -1 keeps the normal schedule
+        self.tide_block_cull_backend = "cpu"  # {cpu, gpu}; frustum block cull backend
+        self.tide_block_cull_camera_chunk = 8  # GPU cull cameras per chunk
+        # TideGS Micro Pipeline uses fixed windows: all P/C1 submissions,
+        # then all M/C2 submissions, then ordered Gaussian backward G.
+        # ``off`` keeps the synchronous distributed rasterizer.
+        self.tide_forward_pipeline = "off"  # {off, micro}
+        self.tide_pipeline_buffer_count = 2
+        self.tide_nccl_stream_priority = -1
         # Public TideGS aliases. These map onto the internal paper_* names for
         # checkpoint and args.json compatibility.
         self.tide_optimizer_deferred_mode = ""
@@ -220,6 +267,9 @@ class AuxiliaryParams(ParamGroup):
         self.tide_resident_capacity_blocks = ""
         self.tide_optimizer_state_mode = ""
         self.tide_optimizer_backend = ""
+        self.tide_optimizer_algorithm = ""
+        self.tide_adam_update_clip_lr_multiple = 0.0  # GPU-resident Adam final delta limit = k * abs(component LR); 0 disables.
+        self.optimizer = ""  # Public alias for paper_optimizer_algorithm
         self.tide_block_reader_backend = ""
         self.tide_free_unified_params = False
         self.tide_debug_logging = False
@@ -231,6 +281,8 @@ class AuxiliaryParams(ParamGroup):
 
     def extract(self, args):
         g = super().extract(args)
+        if getattr(g, "tide_forward_pipeline", None) is not None:
+            g.tide_forward_pipeline = normalize_pipeline_mode(g.tide_forward_pipeline)
         return g
 
 
@@ -298,8 +350,6 @@ class OptimizationParams(ParamGroup):
 
 class BenchmarkParams(ParamGroup):
     def __init__(self, parser):
-        self.enable_timer = False  # Log running time from python side.
-        self.end2end_time = True  # Log end2end training time.
         self.check_gpu_memory = False  # check gpu memory usage.
         self.check_cpu_memory = False  # check cpu memory usage.
         self.log_memory_summary = False
@@ -366,6 +416,27 @@ def get_combined_args(parser: ArgumentParser, auto_find_cfg_args_path=False):
     args_cfgfile = eval(cfgfile_string)
 
     merged_dict = vars(args_cfgfile).copy()
+    # Saved configurations may name a historical writer. Payload readers use
+    # their own codec metadata; subsequent writes always use the fixed codec.
+    for key in ("paper_optimizer_state_codebook", "tide_optimizer_state_codebook"):
+        merged_dict.pop(key, None)
+    saved_quantization = merged_dict.pop("tide_optimizer_state_quantization", None)
+    if "paper_optimizer_state_quantization" in merged_dict:
+        saved_quantization = merged_dict["paper_optimizer_state_quantization"]
+    if saved_quantization is not None:
+        saved_quantization = str(saved_quantization).lower()
+        merged_dict["paper_optimizer_state_quantization"] = saved_quantization
+        if saved_quantization in {"fp16", "int8_dynamic", "int8_calibrated"}:
+            merged_dict["paper_optimizer_state_quantization"] = "int8"
+            merged_dict["paper_optimizer_state_quant_tile_size"] = 512
+        elif saved_quantization == "int8":
+            # Fixed-format checkpoints carry their own supported tile size.
+            # Old invalid saved values still migrate to the default 512.
+            if merged_dict.get("paper_optimizer_state_quant_tile_size", 512) not in (512, 2048):
+                merged_dict["paper_optimizer_state_quant_tile_size"] = 512
+        elif saved_quantization == "off":
+            merged_dict["paper_optimizer_state_quantization"] = "off"
+    merged_dict.pop("tide_optimizer_state_quant_tile_size", None)
     for k, v in vars(args_cmdline).items():
         if v != None:
             merged_dict[k] = v
@@ -398,10 +469,13 @@ def find_latest_checkpoint(log_folder):
             has_pure_ssd_manifest = os.path.exists(
                 os.path.join(folder_path, "pure_ssd_checkpoint.json")
             )
+            has_distributed_manifest = os.path.exists(
+                os.path.join(folder_path, "pure_ssd_distributed_checkpoint.json")
+            )
             has_legacy_pth = any(
                 file_name.endswith(".pth") for file_name in os.listdir(folder_path)
             )
-            if has_pure_ssd_manifest or has_legacy_pth:
+            if has_pure_ssd_manifest or has_distributed_manifest or has_legacy_pth:
                 valid_checkpoints.append((iteration, folder_path))
         if valid_checkpoints:
             valid_checkpoints.sort(key=lambda x: x[0], reverse=True)
@@ -447,21 +521,59 @@ def _apply_tide_aliases(args):
         ("tide_resident_capacity_blocks", "paper_resident_capacity_blocks"),
         ("tide_optimizer_state_mode", "paper_optimizer_state_mode"),
         ("tide_optimizer_backend", "paper_optimizer_backend"),
+        ("tide_optimizer_algorithm", "paper_optimizer_algorithm"),
+        ("optimizer", "paper_optimizer_algorithm"),
         ("tide_block_reader_backend", "paper_block_reader_backend"),
     )
     for alias_name, internal_name in alias_pairs:
         value = getattr(args, alias_name, "")
         if value != "":
             setattr(args, internal_name, value)
+    algorithm = str(getattr(args, "paper_optimizer_algorithm", "adam")).strip().lower()
+    if algorithm != "adam":
+        raise ValueError(f"Unsupported optimizer algorithm: {algorithm!r}; expected adam")
+    args.paper_optimizer_algorithm = algorithm
     if getattr(args, "tide_free_unified_params", False):
         args.paper_free_unified_params = True
     if getattr(args, "tide_debug_logging", False):
         args.paper_debug_logging = True
 
 
+def _validate_adam_update_clip(args):
+    value = float(getattr(args, "tide_adam_update_clip_lr_multiple", 0.0))
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError("tide_adam_update_clip_lr_multiple must be finite and non-negative")
+    args.tide_adam_update_clip_lr_multiple = value
+    if value > 0.0:
+        if str(getattr(args, "paper_optimizer_algorithm", "adam")).lower() != "adam":
+            raise ValueError("tide_adam_update_clip_lr_multiple is supported only for Adam")
+        if str(getattr(args, "paper_optimizer_backend", "cpu")).lower() != "gpu_resident":
+            raise ValueError("tide_adam_update_clip_lr_multiple requires paper_optimizer_backend=gpu_resident")
+        if (str(getattr(args, "ssd_execution_mode", "fast_ram")).lower() != "paper"
+                or not getattr(args, "use_ssd_offload", False)):
+            raise ValueError("tide_adam_update_clip_lr_multiple requires paper SSD offload mode")
+
+
+def _is_uncapped_distributed_active_set(args):
+    return (
+        getattr(args, "tide_distributed_mode", "off") == "gaussian_sharded"
+        and getattr(args, "paper_resident_selection_policy", "") == "passthrough_active_set"
+        and int(getattr(args, "paper_resident_capacity_blocks", 0)) == -1
+        and int(getattr(args, "tide_resident_per_rank_capacity_blocks", 0)) == 0
+    )
+
+
 def init_args(args):
+    if getattr(args, "tide_plan_process", False) and not getattr(args, "tide_async_plan", False):
+        raise ValueError("--tide_plan_process requires --tide_async_plan")
+    if sum(bool(getattr(args, flag, False)) for flag in (
+        "tide_summary_metrics", "tide_light_timeline", "tide_detailed_metrics"
+    )) > 1:
+        raise ValueError("--tide_summary_metrics, --tide_light_timeline and --tide_detailed_metrics are mutually exclusive")
+    args.tide_forward_pipeline = normalize_pipeline_mode(getattr(args, "tide_forward_pipeline", "off"))
     _apply_tide_aliases(args)
     _apply_pure_ssd_release_defaults(args)
+    _validate_adam_update_clip(args)
 
     assert (
         sum([args.clm_offload, args.naive_offload, args.no_offload]) == 1
@@ -469,6 +581,8 @@ def init_args(args):
 
     # Logging are saved with where model is saved.
     args.log_folder = args.model_path
+    if args.auto_start_checkpoint:
+        args.start_checkpoint = find_latest_checkpoint(args.log_folder)
 
     if hasattr(args, "ssd_execution_mode"):
         args.ssd_execution_mode = str(args.ssd_execution_mode).lower()
@@ -481,13 +595,51 @@ def init_args(args):
             "Invalid paper_optimizer_deferred_mode="
             f"{args.paper_optimizer_deferred_mode!r}; expected one of off, same_iter, cross_iter"
         )
+    if hasattr(args, "tide_distributed_mode"):
+        args.tide_distributed_mode = str(args.tide_distributed_mode).lower()
+        assert args.tide_distributed_mode in {"off", "gaussian_sharded"}, (
+            "tide_distributed_mode must be off or gaussian_sharded"
+        )
+    if hasattr(args, "tide_camera_assignment"):
+        args.tide_camera_assignment = str(args.tide_camera_assignment).lower()
+        assert args.tide_camera_assignment in {"equal", "gaussian_balanced"}, (
+            "tide_camera_assignment must be equal or gaussian_balanced"
+        )
+    if hasattr(args, "tide_camera_microbatch"):
+        args.tide_camera_microbatch = int(args.tide_camera_microbatch)
+        assert args.tide_camera_microbatch > 0, "tide_camera_microbatch must be positive"
+    if hasattr(args, "tide_owner_balance_samples"):
+        args.tide_owner_balance_samples = int(args.tide_owner_balance_samples)
+        assert args.tide_owner_balance_samples >= 0, (
+            "tide_owner_balance_samples must be non-negative"
+        )
+    if hasattr(args, "tide_tile_contribution_mode"):
+        args.tide_tile_contribution_mode = str(
+            args.tide_tile_contribution_mode
+        ).lower()
+        assert args.tide_tile_contribution_mode in {"off", "profile", "apply"}, (
+            "tide_tile_contribution_mode must be off, profile, or apply"
+        )
+    if hasattr(args, "tide_tile_alpha_threshold"):
+        args.tide_tile_alpha_threshold = float(args.tide_tile_alpha_threshold)
+        assert math.isfinite(args.tide_tile_alpha_threshold), (
+            "tide_tile_alpha_threshold must be finite"
+        )
+        assert 0.0 < args.tide_tile_alpha_threshold <= 1.0 / 255.0, (
+            "tide_tile_alpha_threshold must be in (0, 1/255]"
+        )
     if hasattr(args, "paper_resident_selection_policy"):
         args.paper_resident_selection_policy = str(args.paper_resident_selection_policy).lower()
         if args.paper_resident_selection_policy == "topc":
             args.paper_resident_selection_policy = "topc_strict"
-        assert args.paper_resident_selection_policy in {"passthrough_active_set", "topc_strict", "topc_balanced"}, (
+        assert args.paper_resident_selection_policy in {
+            "passthrough_active_set",
+            "topc_strict",
+            "topc_balanced",
+        }, (
             "Invalid paper_resident_selection_policy="
-            f"{args.paper_resident_selection_policy!r}; expected one of passthrough_active_set, topc_strict, topc_balanced"
+            f"{args.paper_resident_selection_policy!r}; expected one of passthrough_active_set, "
+            "topc_strict, topc_balanced"
         )
     if hasattr(args, "paper_resident_lambda"):
         args.paper_resident_lambda = float(args.paper_resident_lambda)
@@ -523,23 +675,94 @@ def init_args(args):
         assert args.debug_camera_sample_start >= 0, (
             f"Invalid debug_camera_sample_start={args.debug_camera_sample_start!r}; expected >= 0"
         )
+    if hasattr(args, "ssd_schedule_ordering"):
+        args.ssd_schedule_ordering = str(args.ssd_schedule_ordering).lower()
+        assert args.ssd_schedule_ordering in {
+            "trajectory",
+            "shuffle",
+            "microbatch_shuffle",
+        }, (
+            "Invalid ssd_schedule_ordering="
+            f"{args.ssd_schedule_ordering!r}; expected trajectory, shuffle, or microbatch_shuffle"
+        )
+    if hasattr(args, "tide_trajectory_start_offset"):
+        args.tide_trajectory_start_offset = int(args.tide_trajectory_start_offset)
+        assert args.tide_trajectory_start_offset >= 0, (
+            "Invalid tide_trajectory_start_offset="
+            f"{args.tide_trajectory_start_offset!r}; expected >= 0"
+        )
+        assert (
+            args.tide_trajectory_start_offset == 0
+            or getattr(args, "ssd_schedule_ordering", "trajectory") == "trajectory"
+        ), (
+            "tide_trajectory_start_offset is only valid with "
+            "ssd_schedule_ordering=trajectory"
+        )
 
     if hasattr(args, "paper_optimizer_state_mode"):
         args.paper_optimizer_state_mode = str(args.paper_optimizer_state_mode).lower()
-        assert args.paper_optimizer_state_mode in {"full_cpu", "resident_blocks"}, (
+        assert args.paper_optimizer_state_mode in {
+            "full_cpu",
+            "resident_blocks",
+            "resident_cpu_cache",
+            "resident_ssd_cache",
+        }, (
             "Invalid paper_optimizer_state_mode="
-            f"{args.paper_optimizer_state_mode!r}; expected one of full_cpu, resident_blocks"
+            f"{args.paper_optimizer_state_mode!r}; expected one of full_cpu, resident_blocks, resident_cpu_cache, resident_ssd_cache"
         )
-        if args.paper_optimizer_state_mode == "resident_blocks":
+        if args.paper_optimizer_state_mode in {
+            "resident_blocks",
+            "resident_cpu_cache",
+            "resident_ssd_cache",
+        }:
             assert getattr(args, "sparse_adam", False), (
-                "paper_optimizer_state_mode=resident_blocks currently requires --sparse_adam"
+                "resident optimizer state mode currently requires --sparse_adam"
             )
             assert getattr(args, "disable_auto_densification", False), (
-                "paper_optimizer_state_mode=resident_blocks currently requires --disable_auto_densification"
+                "resident optimizer state mode currently requires --disable_auto_densification"
             )
             assert getattr(args, "paper_optimizer_deferred_mode", "off") == "off", (
-                "paper_optimizer_state_mode=resident_blocks currently requires --paper_optimizer_deferred_mode off"
+                "resident optimizer state mode currently requires --paper_optimizer_deferred_mode off"
             )
+
+    if hasattr(args, "paper_optimizer_state_quantization"):
+        args.paper_optimizer_state_quantization = str(
+            args.paper_optimizer_state_quantization
+        ).lower()
+        assert args.paper_optimizer_state_quantization in {
+            "off",
+            "int8",
+        }, (
+            "Invalid paper_optimizer_state_quantization="
+            f"{args.paper_optimizer_state_quantization!r}; expected off or int8"
+        )
+        args.paper_optimizer_state_quant_tile_size = int(
+            getattr(args, "paper_optimizer_state_quant_tile_size", 512)
+        )
+        assert 1 <= args.paper_optimizer_state_quant_tile_size <= 65535, (
+            "paper_optimizer_state_quant_tile_size must be in [1, 65535]"
+        )
+        if args.paper_optimizer_state_quantization != "off":
+            assert args.paper_optimizer_state_quant_tile_size in (512, 2048), (
+                "fixed INT8 state quantization requires tile size 512 or 2048"
+            )
+            assert args.paper_optimizer_state_mode == "resident_ssd_cache", (
+                "state quantization currently requires paper_optimizer_state_mode="
+                "resident_ssd_cache"
+            )
+            assert bool(getattr(args, "paper_optimizer_state_extent", True)), (
+                "state quantization requires paper_optimizer_state_extent=True"
+            )
+            assert str(getattr(args, "pure_ssd_checkpoint_mode", "incremental")).lower() != "snapshot", (
+                "state quantization requires pure_ssd_checkpoint_mode=incremental"
+            )
+
+    if hasattr(args, "paper_optimizer_algorithm"):
+        algorithm = str(args.paper_optimizer_algorithm).strip().lower()
+        if algorithm != "adam":
+            raise ValueError(f"Unsupported optimizer algorithm: {algorithm!r}; expected adam")
+        args.paper_optimizer_algorithm = algorithm
+
 
     if hasattr(args, "paper_block_reader_backend"):
         args.paper_block_reader_backend = str(args.paper_block_reader_backend).lower()
@@ -577,8 +800,13 @@ def init_args(args):
             f"{args.paper_optimizer_backend!r}; expected one of cpu, gpu_resident"
         )
         if args.paper_optimizer_backend == "gpu_resident":
-            assert getattr(args, "paper_optimizer_state_mode", "full_cpu") == "resident_blocks", (
-                "paper_optimizer_backend=gpu_resident currently requires --paper_optimizer_state_mode resident_blocks"
+            assert getattr(args, "paper_optimizer_state_mode", "full_cpu") in {
+                "resident_blocks",
+                "resident_cpu_cache",
+                "resident_ssd_cache",
+            }, (
+                "paper_optimizer_backend=gpu_resident requires a resident optimizer "
+                "state mode"
             )
             assert getattr(args, "sparse_adam", False), (
                 "paper_optimizer_backend=gpu_resident currently requires --sparse_adam"
@@ -632,15 +860,48 @@ def init_args(args):
         assert args.pure_ssd_checkpoint_keep_last == -1 or args.pure_ssd_checkpoint_keep_last > 0, (
             "pure_ssd_checkpoint_keep_last must be -1 or a positive integer"
         )
+    if hasattr(args, "tide_storage_mode"):
+        args.tide_storage_mode = str(args.tide_storage_mode).lower()
+        if args.tide_storage_mode not in {"inplace", "append"}:
+            raise ValueError("tide_storage_mode must be inplace or append")
     if hasattr(args, "tide_storage_max_patch_files"):
         args.tide_storage_max_patch_files = int(args.tide_storage_max_patch_files)
         assert args.tide_storage_max_patch_files >= 2
     if hasattr(args, "tide_storage_max_patch_gb"):
         args.tide_storage_max_patch_gb = float(args.tide_storage_max_patch_gb)
         assert args.tide_storage_max_patch_gb >= 0
-    if hasattr(args, "tide_storage_min_free_gb"):
-        args.tide_storage_min_free_gb = float(args.tide_storage_min_free_gb)
-        assert args.tide_storage_min_free_gb >= 0
+    if hasattr(args, "tide_storage_compaction_batch_files"):
+        args.tide_storage_compaction_batch_files = int(
+            args.tide_storage_compaction_batch_files
+        )
+        assert args.tide_storage_compaction_batch_files >= 2
+    if hasattr(args, "tide_storage_idle_compaction_seconds"):
+        args.tide_storage_idle_compaction_seconds = float(
+            args.tide_storage_idle_compaction_seconds
+        )
+        assert args.tide_storage_idle_compaction_seconds >= 0
+    if hasattr(args, "tide_storage_compaction_interval_iterations"):
+        args.tide_storage_compaction_interval_iterations = int(
+            args.tide_storage_compaction_interval_iterations
+        )
+        assert args.tide_storage_compaction_interval_iterations >= 0
+    if hasattr(args, "tide_storage_compaction_target_patch_files"):
+        args.tide_storage_compaction_target_patch_files = int(
+            args.tide_storage_compaction_target_patch_files
+        )
+        assert args.tide_storage_compaction_target_patch_files >= 1
+    if hasattr(args, "tide_storage_compaction_rank_concurrency"):
+        args.tide_storage_compaction_rank_concurrency = int(
+            args.tide_storage_compaction_rank_concurrency
+        )
+        assert args.tide_storage_compaction_rank_concurrency >= 1
+    if (
+        getattr(args, "tide_storage_idle_compaction_seconds", 0) > 0
+        and getattr(args, "tide_storage_compaction_interval_iterations", 0) > 0
+    ):
+        raise ValueError(
+            "Idle and iteration-based SSD compaction cannot be enabled together"
+        )
 
     if hasattr(args, "pure_ssd_sort_memory_mb"):
         args.pure_ssd_sort_memory_mb = float(args.pure_ssd_sort_memory_mb)
@@ -686,8 +947,12 @@ def init_args(args):
         assert getattr(args, "paper_optimizer_backend", "cpu") == "gpu_resident", (
             "pure SSD offload requires --paper_optimizer_backend gpu_resident"
         )
-        assert getattr(args, "paper_optimizer_state_mode", "full_cpu") == "resident_blocks", (
-            "pure SSD offload requires --paper_optimizer_state_mode resident_blocks"
+        assert getattr(args, "paper_optimizer_state_mode", "full_cpu") in {
+            "resident_blocks",
+            "resident_cpu_cache",
+            "resident_ssd_cache",
+        }, (
+            "pure SSD offload requires a resident optimizer state mode"
         )
         assert getattr(args, "paper_free_unified_params", False), (
             "pure SSD offload requires --paper_free_unified_params so the full CPU parameter table is released"
@@ -704,10 +969,14 @@ def init_args(args):
         assert getattr(args, "paper_optimizer_deferred_mode", "off") == "off", (
             "pure SSD offload requires --paper_optimizer_deferred_mode off"
         )
-        assert getattr(args, "paper_resident_selection_policy", "passthrough_active_set") in {"topc_strict", "topc_balanced"}, (
-            "pure SSD offload requires --paper_resident_selection_policy topc_strict or topc_balanced"
+        uncapped_active_set = _is_uncapped_distributed_active_set(args)
+        assert uncapped_active_set or getattr(args, "paper_resident_selection_policy", "passthrough_active_set") in {
+            "topc_strict",
+            "topc_balanced",
+        }, (
+            "pure SSD offload requires a TopC resident selection policy"
         )
-        assert getattr(args, "paper_resident_capacity_blocks", -1) > 0, (
+        assert uncapped_active_set or getattr(args, "paper_resident_capacity_blocks", -1) > 0, (
             "pure SSD offload requires a positive --paper_resident_capacity_blocks so VRAM residency is explicitly bounded"
         )
         assert getattr(args, "pure_ssd_init_backend", "streaming") in {"streaming", "inmemory"}, (
@@ -715,8 +984,16 @@ def init_args(args):
         )
         pure_ssd_checkpoint_resume = bool(
             getattr(args, "start_checkpoint", "")
-            and os.path.isfile(
-                os.path.join(args.start_checkpoint, "pure_ssd_checkpoint.json")
+            and (
+                os.path.isfile(
+                    os.path.join(args.start_checkpoint, "pure_ssd_checkpoint.json")
+                )
+                or os.path.isfile(
+                    os.path.join(
+                        args.start_checkpoint,
+                        "pure_ssd_distributed_checkpoint.json",
+                    )
+                )
             )
         )
         if (
@@ -728,8 +1005,27 @@ def init_args(args):
                 "pure SSD streaming init requires --debug_fast_init_scales; full distCUDA2 init is not out-of-core"
             )
 
-    if args.auto_start_checkpoint:
-        args.start_checkpoint = find_latest_checkpoint(args.log_folder)
+    if getattr(args, "tide_distributed_mode", "off") == "gaussian_sharded":
+        world_size = int(os.environ.get("WORLD_SIZE", "1"))
+        assert world_size > 1, (
+            "gaussian_sharded mode must be launched with torchrun and WORLD_SIZE > 1"
+        )
+        assert int(args.bsz) % world_size == 0, (
+            f"global --bsz={args.bsz} must be divisible by WORLD_SIZE={world_size}"
+        )
+        local_cameras = int(args.bsz) // world_size
+        assert int(args.tide_camera_microbatch) <= local_cameras, (
+            "tide_camera_microbatch cannot exceed the per-rank camera count"
+        )
+        assert local_cameras % int(args.tide_camera_microbatch) == 0, (
+            "per-rank camera count must be divisible by tide_camera_microbatch"
+        )
+        assert getattr(args, "pure_ssd_checkpoint_mode", "incremental") == "incremental", (
+            "gaussian_sharded mode currently supports incremental checkpoints only"
+        )
+        assert bool(getattr(args, "pure_ssd_prebuilt_manifest", "")) or bool(
+            getattr(args, "start_checkpoint", "")
+        ), "gaussian_sharded mode requires a prebuilt manifest or distributed checkpoint"
 
     # sort test_iterations
     args.test_iterations.sort()

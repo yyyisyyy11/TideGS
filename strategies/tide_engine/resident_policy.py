@@ -1,5 +1,15 @@
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
+
+
+@dataclass(frozen=True)
+class ResidentSelection:
+    """Only the fields needed by the distributed preview."""
+
+    next_resident_blocks: List[int]
+    stream_in_blocks: List[int]
+    evict_blocks: List[int]
+    updated_recency_scores: Dict[int, float]
 
 
 @dataclass
@@ -245,6 +255,30 @@ def _resolve_balanced_seed_capacity(
     return min(int(capacity), quota)
 
 
+def _validate_resident_transition_sets(
+    current_resident_set: Set[int],
+    next_resident_set: Set[int],
+    keep_resident_blocks: List[int],
+    stream_in_blocks: List[int],
+    evict_blocks: List[int],
+    capacity: int,
+) -> None:
+    keep = set(keep_resident_blocks)
+    stream_in = set(stream_in_blocks)
+    evict = set(evict_blocks)
+    if keep & stream_in or keep & evict or stream_in & evict:
+        raise RuntimeError("resident transition keep/stream-in/evict sets overlap")
+    if keep | stream_in != next_resident_set:
+        raise RuntimeError("resident transition keep/stream-in sets do not form next resident set")
+    if keep | evict != current_resident_set:
+        raise RuntimeError("resident transition keep/evict sets do not form current resident set")
+    if len(next_resident_set) > int(capacity):
+        raise RuntimeError(
+            "resident transition exceeded capacity: "
+            f"resident={len(next_resident_set)}, capacity={int(capacity)}"
+        )
+
+
 def compute_passthrough_resident_transition(
     current_active_blocks: List[int],
     next_active_blocks: List[int],
@@ -322,7 +356,9 @@ def compute_topc_resident_transition(
     resident_capacity_blocks: int = -1,
     balanced_camera_seeds: bool = False,
     balanced_seed_fraction: float = 1.0,
-) -> ResidentTransition:
+    *,
+    selection_only: bool = False,
+) -> Union[ResidentTransition, ResidentSelection]:
     current_active = _sorted_unique_ints(current_active_blocks)
     next_active = _sorted_unique_ints(next_active_blocks)
     current_resident, current_resident_source = _resolve_scored_current_resident(
@@ -338,18 +374,23 @@ def compute_topc_resident_transition(
 
     current_resident_set = set(current_resident)
     next_active_set = set(next_active)
-    current_active_set = set(current_active)
-    candidate_blocks = sorted(current_resident_set | next_active_set)
+    candidates = current_resident_set | next_active_set
 
     requested_capacity = int(resident_capacity_blocks)
-    if requested_capacity < 0:
-        effective_capacity = len(candidate_blocks)
+    effective_capacity = (len(candidates) if requested_capacity < 0
+                          else min(requested_capacity, len(candidates)))
+    next_active_fits = len(next_active_set) <= effective_capacity
+    if not effective_capacity or len(next_active_set) == effective_capacity:
+        competition = ()
+    elif not next_active_fits:
+        competition = next_active
+    elif effective_capacity == len(candidates):
+        competition = ()
     else:
-        effective_capacity = max(0, requested_capacity)
-    effective_capacity = min(effective_capacity, len(candidate_blocks))
+        competition = current_resident_set - next_active_set
 
     scores: Dict[int, float] = {}
-    for block_id in candidate_blocks:
+    for block_id in (competition if selection_only else candidates):
         next_step_useful = 1.0 if block_id in next_active_set else 0.0
         recency_score = float(updated_recency_scores.get(block_id, 0.0))
         scores[block_id] = float(lambda_weight) * next_step_useful + (1.0 - float(lambda_weight)) * recency_score
@@ -362,7 +403,7 @@ def compute_topc_resident_transition(
     )
 
     camera_seed_blocks: List[int] = []
-    if balanced_camera_seeds and effective_capacity > 0:
+    if balanced_camera_seeds and effective_capacity > 0 and not next_active_fits:
         seed_capacity = _resolve_balanced_seed_capacity(
             camera_blocks=next_camera_blocks,
             candidate_blocks=next_active_set,
@@ -377,45 +418,58 @@ def compute_topc_resident_transition(
             capacity=seed_capacity,
         )
 
-    selected_blocks = list(camera_seed_blocks)
-    selected_set = set(selected_blocks)
-    remaining_capacity = max(0, effective_capacity - len(selected_blocks))
-    if remaining_capacity > 0:
-        selected_blocks.extend([
-            block_id
-            for block_id in sorted(candidate_blocks, key=ranking_key)
-            if block_id not in selected_set
-        ][:remaining_capacity])
-    selected_blocks = selected_blocks[:effective_capacity]
-    next_resident_set = set(selected_blocks)
-    optional_selected_blocks = sorted(
-        block_id for block_id in selected_blocks if block_id not in next_active_set
-    )
-    enforce_next_active_coverage = False
-
+    if effective_capacity == len(candidates):
+        next_resident_set = candidates
+    else:
+        next_resident_set = set(next_active if next_active_fits else camera_seed_blocks)
+        remaining = effective_capacity - len(next_resident_set)
+        if remaining > 0:
+            eligible = (b for b in competition if b not in next_resident_set)
+            next_resident_set.update(sorted(eligible, key=ranking_key)[:remaining])
     next_resident = sorted(next_resident_set)
 
     keep_resident_blocks = sorted(current_resident_set & next_resident_set)
     stream_in_blocks = sorted(next_resident_set - current_resident_set)
     evict_blocks = sorted(current_resident_set - next_resident_set)
 
+    _validate_resident_transition_sets(
+        current_resident_set,
+        next_resident_set,
+        keep_resident_blocks,
+        stream_in_blocks,
+        evict_blocks,
+        effective_capacity,
+    )
+    expected_active_coverage = min(len(next_active_set), effective_capacity)
+    actual_active_coverage = len(next_active_set & next_resident_set)
+    if actual_active_coverage != expected_active_coverage:
+        raise RuntimeError(
+            "active-first resident selection violated next-active coverage: "
+            f"expected={expected_active_coverage}, actual={actual_active_coverage}"
+        )
+    if len(next_active_set) >= effective_capacity and len(next_resident_set) != actual_active_coverage:
+        raise RuntimeError(
+            "active-first resident selection retained stale blocks while next-active "
+            "blocks filled the resident capacity"
+        )
+
+    if selection_only:
+        return ResidentSelection(next_resident, stream_in_blocks, evict_blocks, updated_recency_scores)
+
+    current_active_set = set(current_active)
     active_overlap_blocks = sorted(current_active_set & next_active_set)
     active_delta_plus_blocks = sorted(next_active_set - current_active_set)
     active_delta_minus_blocks = sorted(current_active_set - next_active_set)
-
-    selected_scores = [scores[block_id] for block_id in next_resident]
-    topc_cutoff_score = min(selected_scores) if selected_scores else 0.0
+    optional_selected_blocks = sorted(next_resident_set - next_active_set)
+    topc_cutoff_score = min((scores[b] for b in next_resident), default=0.0)
     next_camera_coverage, next_camera_total = _camera_coverage_counts(
-        next_camera_blocks,
-        next_resident_set,
-        next_active_set,
+        next_camera_blocks, next_resident_set, next_active_set,
     )
-
     return ResidentTransition(
         current_active_blocks=current_active,
         next_active_blocks=next_active,
         current_resident_blocks=current_resident,
-        candidate_blocks=candidate_blocks,
+        candidate_blocks=sorted(candidates),
         next_resident_blocks=next_resident,
         keep_resident_blocks=keep_resident_blocks,
         stream_in_blocks=stream_in_blocks,
@@ -424,7 +478,7 @@ def compute_topc_resident_transition(
         active_delta_plus_blocks=active_delta_plus_blocks,
         active_delta_minus_blocks=active_delta_minus_blocks,
         next_camera_ids=list(next_camera_ids or []),
-            resident_selection_policy="topc_balanced" if balanced_camera_seeds else "topc_strict",
+        resident_selection_policy="topc_balanced" if balanced_camera_seeds else "topc_strict",
         resident_capacity_blocks=effective_capacity,
         requested_resident_capacity_blocks=requested_capacity,
         current_resident_source=current_resident_source,
@@ -432,10 +486,10 @@ def compute_topc_resident_transition(
         resident_recency_decay=float(recency_decay),
         balanced_seed_fraction=float(balanced_seed_fraction) if balanced_camera_seeds else 0.0,
         topc_cutoff_score=float(topc_cutoff_score),
-        next_active_coverage=len(next_active_set & next_resident_set),
+        next_active_coverage=actual_active_coverage,
         next_camera_coverage=next_camera_coverage,
         next_camera_total=next_camera_total,
-        enforce_next_active_coverage=enforce_next_active_coverage,
+        enforce_next_active_coverage=True,
         updated_recency_scores=updated_recency_scores,
         optional_selected_blocks=optional_selected_blocks,
         camera_seed_blocks=camera_seed_blocks,

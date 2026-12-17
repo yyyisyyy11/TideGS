@@ -14,7 +14,21 @@ from collections import OrderedDict
 from queue import Queue, Empty, Full
 from typing import Dict, List, Set, Optional, Tuple
 import torch
+from utils import scaling_diag as diag
 import psutil
+from utils.tide_trace import tide_range
+try:
+    from .state_quantization import StatePayload, state_payload_from_tensor
+except ImportError:  # pragma: no cover - standalone lightweight test loader
+    try:
+        from storage.state_quantization import StatePayload, state_payload_from_tensor
+    except ImportError:
+        class StatePayload:  # type: ignore[no-redef]
+            pass
+
+        def state_payload_from_tensor(tensor, *, codec="fp32_v1", qtile_size=512):
+            _ = codec, qtile_size
+            return tensor
 
 
 class TieredCacheManager:
@@ -37,6 +51,7 @@ class TieredCacheManager:
         prefetch_distance: int = 5,
         eviction_threshold: float = 0.8,
         verbose: bool = True,
+        max_clean_state_cache_bytes: int = 256 * 1024 * 1024,
     ):
         """
         Initialize Tiered Cache Manager.
@@ -48,11 +63,12 @@ class TieredCacheManager:
             point_dim: Dimension per point
             prefetch_distance: Number of future blocks to prefetch
             eviction_threshold: RAM usage ratio to trigger eviction (0-1)
+            max_clean_state_cache_bytes: Byte cap for read-only SSD state records
         """
 
-        # 保存底层存储引用
-        # 当 RAM 缓存 Miss时，需要调用它从SSD 中读取
-        # 当 RAM 缓存中有脏数据需要罗盘时，需要调用它写入 SSD
+        # Keep a reference to the backing storage.
+        # RAM-cache misses read from SSD through this object.
+        # Dirty RAM-cache data is written to SSD through this object.
         self.storage = storage_manager
         self.max_ram_bytes = int(max_ram_gb * 1024 * 1024 * 1024)
         self.block_size = block_size
@@ -65,27 +81,50 @@ class TieredCacheManager:
         self.bytes_per_block = block_size * point_dim * 4  # float32
 
         # Cache storage
-        # 核心缓存结构
-        # 用OrderedDict 来实现 Least Recently Used （LRU）
-        # - 最新访问的移动到末尾
-        # - 内存满时，弹出最前面的（最久未使用的）
+        # Core cache structure.
+        # OrderedDict implements Least Recently Used (LRU).
+        # - Move the most recently accessed entry to the end.
+        # - Evict the first entry when the cache is full.
         self.cache_data: OrderedDict[int, torch.Tensor] = OrderedDict()
-        # 记录脏块的id，如果id在这个set中，那么说明它在内存中的版本比SSD中的版本更新
-        # 驱逐前必须先flush，写回SSD
+        self._cache_entry_bytes: Dict[int, int] = {}
+        self._resident_ram_bytes = 0
+        # Track dirty block IDs. An entry here is newer in RAM than on SSD.
+        # Dirty blocks must be flushed to SSD before eviction.
         self.dirty_set: Set[int] = set()
         self.block_versions: Dict[int, int] = {}
+        self.block_origin_iterations: Dict[int, int] = {}
         self.cache_lock = threading.RLock()
         
         # [FIX] Flushing buffer to prevent race condition
-        # 正在写入 SSD 的 dirty blocks 会暂存在这里，防止 prefetch 读到旧数据
-        # Key: block_id, Value: (tensor, timestamp)
+        # Keep dirty blocks being written to SSD here so prefetch cannot read stale data.
+        # Key: block_id, value: (tensor, timestamp).
         self.flushing_buffer: Dict[int, Tuple[torch.Tensor, float, int]] = {}
         self.flushing_lock = threading.RLock()
 
+        # Paired optimizer-state payloads kept with the Gaussian block until the
+        # block is written back. Values are (opaque payload or FP32 tensor, step,
+        # version).
+        self.state_payloads: Dict[int, Tuple[object, int, int]] = {}
+        self._state_payload_bytes = 0
+        self.state_payloads_lock = threading.RLock()
+        # SSD reads are clean: never mix them with pending paired writebacks.
+        self.max_clean_state_cache_bytes = max(0, int(max_clean_state_cache_bytes))
+        self._clean_state_read_cache: OrderedDict[int, Tuple[Dict, int]] = OrderedDict()
+        self._clean_state_cache_bytes = 0
+        # A mutation during an unlocked SSD read must prevent stale reinsertion.
+        self._clean_state_cache_epoch = 0
+        self.state_prefetch_enabled = False
+        self._state_flush_barrier = None
+        self._state_pending_predicate = None
+        # Distributed parameter publication and Adam snapshot submission can
+        # finish in either order. Only the affected blocks are ineligible for LRU.
+        self._pending_extent_versions: Dict[int, int] = {}
+        self._snapshot_versions: Dict[int, int] = {}
+
         # Async sync queue: (block_id, gpu_tensor, cuda_stream)
-        # 生产者消费者模式，用于异步将GPU上的更新同步回RAM
-        # 队列元素: (block_id, gpu_tensor, cuda_stream)
-        # maxsize = 100, 限制队列长度，防止GPU跑太快导致内存堆积
+        # Producer-consumer queue for asynchronously syncing GPU updates back to RAM.
+        # Queue elements: (block_id, gpu_tensor, cuda_stream).
+        # maxsize=100 prevents unbounded memory growth when the GPU runs ahead.
         self.sync_queue: Queue = Queue(maxsize=100)
         self.sync_thread = None
         self.sync_running = False
@@ -108,8 +147,19 @@ class TieredCacheManager:
         self.inflight_reads: Dict[int, threading.Event] = {}
         self.inflight_lock = threading.RLock()
 
-        # Prefetch tracking， 防止重复预取同一个block
+        # Prefetch tracking prevents duplicate requests for the same block.
         self.prefetch_history: Set[int] = set()
+        self._foreground_iteration: Optional[int] = None
+        self.timeline_enabled = False
+        self._io_events: List[Dict[str, object]] = []
+        self._io_events_lock = threading.Lock()
+
+        # Optional listeners used by the single-card optimizer state tier.
+        # They are deliberately additive: the Gaussian cache remains usable
+        # when no optimizer is attached.
+        self._state_eviction_listeners = []
+        self._state_flush_complete_listeners = []
+        self._state_admission_listeners = []
 
         # Statistics
         self.stats = {
@@ -139,21 +189,442 @@ class TieredCacheManager:
             'future_prefetch_time': 0.0,
             'future_prefetch_errors': 0,
             'future_prefetch_reserved': 0,
+            'urgent_storage_read_calls': 0,
+            'urgent_storage_read_blocks': 0,
+            'urgent_storage_read_time': 0.0,
+            'future_storage_read_calls': 0,
+            'future_storage_read_blocks': 0,
+            'future_storage_read_time': 0.0,
+            'future_materialize_time': 0.0,
+            'ssd_bytes_read_urgent': 0,
+            'ssd_bytes_read_future': 0,
+            'ssd_bytes_written_async': 0,
+            'ssd_bytes_written_sync': 0,
+            'ssd_state_bytes_written_async': 0,
+            'ssd_state_bytes_written_sync': 0,
             'inflight_wait_blocks': 0,
             'inflight_wait_time': 0.0,
             'inflight_fallback_blocks': 0,
         }
 
-        # Start async worker threads
+        # Start async worker threads before any cache operation or listener
+        # notification.  State listeners are optional and must not control
+        # the lifetime of the Gaussian cache workers.
         self._start_sync_thread()
         self._start_flush_thread()
         self._start_future_prefetch_thread()
 
+    def _check_storage_health(self):
+        check = getattr(self.storage, "assert_healthy", None)
+        if callable(check):
+            check()
+
+    def register_state_eviction_listener(self, callback) -> None:
+        """Notify a listener when a clean Gaussian block leaves RAM."""
+        if not callable(callback):
+            raise TypeError("state eviction listener must be callable")
+        with self.cache_lock:
+            if callback not in self._state_eviction_listeners:
+                self._state_eviction_listeners.append(callback)
+
+    def register_state_flush_complete_listener(self, callback) -> None:
+        """Notify a listener after a dirty Gaussian eviction leaves flushing."""
+        if not callable(callback):
+            raise TypeError("state flush-complete listener must be callable")
+        with self.cache_lock:
+            if callback not in self._state_flush_complete_listeners:
+                self._state_flush_complete_listeners.append(callback)
+
+    def register_state_admission_listener(self, callback) -> None:
+        """Notify a listener when a Gaussian block is present in RAM."""
+        if not callable(callback):
+            raise TypeError("state admission listener must be callable")
+        with self.cache_lock:
+            if callback not in self._state_admission_listeners:
+                self._state_admission_listeners.append(callback)
+
+    def begin_extent_writeback(self, versions: Dict[int, int]) -> None:
+        """Reserve the GPU versions before the asynchronous parameter handoff."""
+        with self.cache_lock:
+            if self._snapshot_versions or not self._pending_extent_versions.keys().isdisjoint(versions):
+                raise RuntimeError("overlapping parameter/state writeback")
+            self._snapshot_versions = dict(versions)
+            self._pending_extent_versions.update(versions)
+
+    def cancel_extent_writeback(self) -> None:
+        """Undo a failed submission before the foreground starts snapshotting."""
+        with self.cache_lock:
+            for block in self._snapshot_versions:
+                self._pending_extent_versions.pop(block, None)
+            self._snapshot_versions = {}
+
+    def finish_extent_snapshots(self) -> None:
+        """Encoding may continue under the existing per-block flush barrier."""
+        with self.cache_lock:
+            for block, version in self._snapshot_versions.items():
+                if self.block_versions.get(block, 0) >= version:
+                    self._pending_extent_versions.pop(block, None)
+            self._snapshot_versions = {}
+
+    def extent_snapshot_versions(self, block_ids):
+        # The single foreground producer owns this immutable map from begin
+        # through finish. Never take cache_lock while holding optimizer locks.
+        current = self._snapshot_versions
+        return [current[b] if b in current else int(self.block_versions.get(b, 0))
+                for b in block_ids]
+
+    def register_state_flush_barrier(self, callback) -> None:
+        """Wait for a listener before a patch write that may carry state.
+
+        Paired optimizer state is attached by a background encode worker; the
+        barrier keeps a flush from writing a block while its state is still in
+        flight, which would persist parameters without their moment tensors.
+        """
+        if not callable(callback):
+            raise TypeError("state flush barrier must be callable")
+        self._state_flush_barrier = callback
+
+    def register_state_pending_predicate(self, callback) -> None:
+        """Tell the cache which blocks still have an in-flight state encode.
+
+        Such a block must be written back rather than dropped as a clean
+        victim: its state payload is attached by the encode worker, and losing
+        the block now would leave the pair only half persisted.
+        """
+        if not callable(callback):
+            raise TypeError("state pending predicate must be callable")
+        self._state_pending_predicate = callback
+
+    def _notify_state_listeners(self, listeners, block_id: int, version: int = 0) -> None:
+        for callback in tuple(listeners):
+            try:
+                callback(int(block_id), int(version))
+            except Exception as error:
+                print(
+                    f"[TieredCache] WARNING: state listener failed for block "
+                    f"{int(block_id)}: {error}"
+                )
+
+    def enable_state_prefetch(self, enabled: bool = True) -> None:
+        """Prefetch paired state extents together with future Gaussian blocks."""
+        self.state_prefetch_enabled = bool(enabled)
+
+    def _prefetch_states_for(self, block_ids) -> None:
+        if not self.state_prefetch_enabled:
+            return
+        if not hasattr(self.storage, "read_block_states"):
+            return
+        try:
+            payloads = self.state_prefetch(block_ids)
+        except Exception as error:
+            print(f"[TieredCache] WARNING: state prefetch failed: {error}")
+            return
+        self.stats['state_prefetch_blocks'] = (
+            self.stats.get('state_prefetch_blocks', 0) + len(payloads)
+        )
+
+    def _invalidate_clean_state_locked(self, block_id: int) -> None:
+        """Invalidate a read generation; caller holds state_payloads_lock."""
+        self._clean_state_cache_epoch += 1
+        entry = self._clean_state_read_cache.pop(int(block_id), None)
+        if entry is not None:
+            self._clean_state_cache_bytes -= entry[1]
+
+    def _cache_clean_state_locked(self, block_id: int, record: Dict) -> None:
+        # Count both representations when legacy records retain bytes and a
+        # tensor, but count aliases of the same backing storage only once.
+        tensors = [value for value in record.values() if torch.is_tensor(value)]
+        buffers = {}
+        for value in record.values():
+            if isinstance(value, StatePayload):
+                value = value.payload
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                buffers[id(value)] = memoryview(value).nbytes
+        size = self._unique_storage_bytes(tensors) + sum(buffers.values())
+        old = self._clean_state_read_cache.pop(block_id, None)
+        if old is not None:
+            self._clean_state_cache_bytes -= old[1]
+        cap = max(0, int(self.max_clean_state_cache_bytes))
+        # Oversized reads remain usable by the caller without displacing the
+        # entire cache or violating the byte limit.
+        if cap and size <= cap:
+            self._clean_state_read_cache[block_id] = (dict(record), size)
+            self._clean_state_cache_bytes += size
+        while self._clean_state_read_cache and self._clean_state_cache_bytes > cap:
+            _, (_, evicted_bytes) = self._clean_state_read_cache.popitem(last=False)
+            self._clean_state_cache_bytes -= evicted_bytes
+
+    @staticmethod
+    def _state_payload_size(payload) -> int:
+        if isinstance(payload, StatePayload):
+            return int(payload.compressed_size)
+        return int(payload.numel()) * int(payload.element_size())
+
+    def _pop_state_payload_locked(self, block_id: int):
+        """Remove pending state and its byte charge under state_payloads_lock."""
+        entry = self.state_payloads.pop(block_id, None)
+        if entry is not None:
+            self._state_payload_bytes -= self._state_payload_size(entry[0])
+        return entry
+
+    def state_payload_stats(self) -> Tuple[int, int]:
+        """Return pending state count and bytes without walking the payloads."""
+        with self.state_payloads_lock:
+            return len(self.state_payloads), self._state_payload_bytes
+
+    def attach_block_state(
+        self,
+        block_id: int,
+        payload,
+        *,
+        step: int = 0,
+        state_version: Optional[int] = None,
+    ) -> None:
+        """Attach a flat optimizer-state payload to a cached Gaussian block.
+
+        The payload is written to the same patch as the block on the next flush,
+        so state and parameters share one index version.
+        """
+        if payload is None:
+            with self.state_payloads_lock:
+                self._invalidate_clean_state_locked(block_id)
+            return
+        if isinstance(payload, StatePayload):
+            cached_value = payload
+        elif torch.is_tensor(payload):
+            cached_value = payload.detach().to("cpu").contiguous()
+        else:
+            cached_value = torch.as_tensor(payload, dtype=torch.float32).contiguous()
+        payload_bytes = self._state_payload_size(cached_value)
+        with self.state_payloads_lock:
+            self._invalidate_clean_state_locked(block_id)
+            version = (
+                int(state_version)
+                if state_version is not None
+                else int(self.block_versions.get(int(block_id), 0))
+            )
+            entry = (cached_value, int(step), version)
+            old = self.state_payloads.get(int(block_id))
+            old_bytes = 0 if old is None else self._state_payload_size(old[0])
+            self.state_payloads[int(block_id)] = entry
+            self._state_payload_bytes += payload_bytes - old_bytes
+
+    def take_block_state(self, block_id: int):
+        """Remove and return the attached state payload for a block, if any."""
+        self._check_storage_health()
+        with self.state_payloads_lock:
+            self._invalidate_clean_state_locked(block_id)
+            entry = self._pop_state_payload_locked(int(block_id))
+        if entry is None:
+            return None
+        state_value, step, version = entry
+        result = {"payload": state_value, "step": int(step), "version": int(version)}
+        if torch.is_tensor(state_value):
+            result["tensor"] = state_value
+        return result
+
+    def peek_block_state(self, block_id: int):
+        self._check_storage_health()
+        with self.state_payloads_lock:
+            entry = self.state_payloads.get(int(block_id))
+        if entry is None:
+            return None
+        state_value, step, version = entry
+        result = {"payload": state_value, "step": int(step), "version": int(version)}
+        if torch.is_tensor(state_value):
+            result["tensor"] = state_value
+        return result
+
+    def take_block_state_if_match(self, block_id: int, *, payload, step: int, version: int):
+        """Consume the exact restored generation, preserving newer attachments."""
+        with self.state_payloads_lock:
+            self._invalidate_clean_state_locked(block_id)
+            entry = self.state_payloads.get(int(block_id))
+            if (entry is None or entry[0] is not payload
+                    or int(entry[1]) != int(step) or int(entry[2]) != int(version)):
+                return None
+            self._pop_state_payload_locked(int(block_id))
+        return {"payload": entry[0], "step": int(entry[1]), "version": int(entry[2])}
+
+    def peek_block_states(self, block_ids) -> Dict[int, Dict]:
+        """Snapshot all requested pending states under a single lock."""
+        self._check_storage_health()
+        block_ids = list(dict.fromkeys(int(block_id) for block_id in block_ids))
+        result: Dict[int, Dict] = {}
+        with self.state_payloads_lock:
+            for block_id in block_ids:
+                entry = self.state_payloads.get(block_id)
+                if entry is None:
+                    continue
+                state_value, step, version = entry
+                record = {"payload": state_value, "step": int(step), "version": int(version)}
+                if torch.is_tensor(state_value):
+                    record["tensor"] = state_value
+                result[block_id] = record
+        return result
+
+    def consume_block_states_if_match(self, expected_records: Dict[int, Dict]) -> None:
+        """Atomically consume restored generations, preserving newer state."""
+        expected_records = [(int(block_id), record) for block_id, record in expected_records.items()]
+        with self.state_payloads_lock:
+            for block_id, expected in expected_records:
+                entry = self.state_payloads.get(block_id)
+                if entry is None:
+                    continue
+                error_message = f"optimizer state changed during consume for block {block_id}"
+                try:
+                    matches = (
+                        entry[0] is expected["payload"]
+                        and int(entry[1]) == int(expected["step"])
+                        and int(entry[2]) == int(expected["version"])
+                    )
+                except (KeyError, TypeError, ValueError, OverflowError) as error:
+                    raise RuntimeError(error_message) from error
+                if not matches:
+                    raise RuntimeError(error_message)
+            for block_id, _ in expected_records:
+                self._pop_state_payload_locked(block_id)
+                self._invalidate_clean_state_locked(block_id)
+
+    def state_prefetch(self, block_ids, *, allow_storage: bool = True) -> Dict[int, Dict]:
+        """Return pending, clean cached, then on-disk optimizer state, in order."""
+        self._check_storage_health()
+        block_ids = list(dict.fromkeys(int(b) for b in block_ids))
+        result: Dict[int, Dict] = {}
+        with self.state_payloads_lock:
+            for block_id in block_ids:
+                entry = self.state_payloads.get(block_id)
+                if entry is not None:
+                    state_value, step, version = entry
+                    result[block_id] = {
+                        "payload": state_value,
+                        "step": int(step),
+                        "version": int(version),
+                    }
+                    if torch.is_tensor(state_value):
+                        result[block_id]["tensor"] = state_value
+                elif block_id in self._clean_state_read_cache:
+                    record, _ = self._clean_state_read_cache[block_id]
+                    self._clean_state_read_cache.move_to_end(block_id)
+                    result[block_id] = dict(record)
+            read_epoch = self._clean_state_cache_epoch
+        missing = [b for b in block_ids if b not in result]
+        if allow_storage and missing and hasattr(self.storage, "read_block_states"):
+            payloads = self.storage.read_block_states(missing)
+            missing_set = set(missing)
+            with self.state_payloads_lock:
+                # Recheck pending attachments after I/O so newer state wins.
+                attached = self.state_prefetch(missing, allow_storage=False)
+                for block_id, record in payloads.items():
+                    block_id = int(block_id)
+                    if block_id not in missing_set or block_id in attached:
+                        continue
+                    result[block_id] = dict(record)
+                    if read_epoch == self._clean_state_cache_epoch:
+                        self._cache_clean_state_locked(block_id, record)
+                result.update(attached)
+        return result
+
+    def _state_payloads_for_flush(self, block_ids, block_versions) -> Dict[int, Tuple[object, int]]:
+        payloads: Dict[int, Tuple[object, int]] = {}
+        with self.state_payloads_lock:
+            for block_id in block_ids:
+                self._invalidate_clean_state_locked(block_id)
+                entry = self.state_payloads.get(int(block_id))
+                if entry is None:
+                    continue
+                state_value, step, version = entry
+                flush_version = block_versions.get(int(block_id))
+                if flush_version is None or int(version) <= int(flush_version):
+                    payloads[int(block_id)] = (state_value, int(step))
+        return payloads
+
+    def _forget_flushed_states(self, block_ids, block_versions) -> None:
+        with self.state_payloads_lock:
+            for block_id in block_ids:
+                self._invalidate_clean_state_locked(block_id)
+                entry = self.state_payloads.get(int(block_id))
+                if entry is None:
+                    continue
+                _, _, version = entry
+                flush_version = block_versions.get(int(block_id))
+                if flush_version is not None and int(version) <= int(flush_version):
+                    self._pop_state_payload_locked(int(block_id))
+
+    def set_foreground_iteration(self, iteration: Optional[int]) -> None:
+        self._foreground_iteration = (
+            None if iteration is None else int(iteration)
+        )
+
+    def set_timeline_enabled(self, enabled: bool) -> None:
+        """Enable precise host-clock events for an explicit profiling run."""
+        self.timeline_enabled = bool(enabled)
+
+    def _record_io_event(self, **event) -> None:
+        if self.timeline_enabled:
+            event.setdefault("thread_id", threading.get_native_id())
+            event.setdefault("timing_source", "host_monotonic")
+        with self._io_events_lock:
+            self._io_events.append(dict(event))
+
+    def record_io_event(self, **event) -> None:
+        self._record_io_event(**event)
+
+    def record_partitioned_io_events(
+        self,
+        *,
+        operation: str,
+        tier: str,
+        block_tensors: Dict[int, torch.Tensor],
+        service_ms: float,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+    ) -> None:
+        if not block_tensors:
+            return
+        groups: Dict[Optional[int], Dict[str, int]] = {}
+        for raw_block_id, tensor in block_tensors.items():
+            block_id = int(raw_block_id)
+            origin = None
+            if block_origin_iterations is not None:
+                origin = block_origin_iterations.get(block_id)
+            if origin is None:
+                origin = origin_iteration
+            if origin is not None:
+                origin = int(origin)
+            values = groups.setdefault(origin, {"blocks": 0, "bytes": 0})
+            values["blocks"] += 1
+            values["bytes"] += self._tensor_nbytes(tensor)
+
+        total_bytes = sum(values["bytes"] for values in groups.values())
+        total_blocks = sum(values["blocks"] for values in groups.values())
+        for origin, values in groups.items():
+            weight = (
+                float(values["bytes"]) / float(total_bytes)
+                if total_bytes > 0
+                else float(values["blocks"]) / float(total_blocks)
+            )
+            self._record_io_event(
+                operation=operation,
+                tier=tier,
+                origin_iteration=origin,
+                target_iteration=None,
+                blocks=values["blocks"],
+                bytes=values["bytes"],
+                service_ms=float(service_ms) * weight,
+            )
+
+    def drain_io_events(self) -> List[Dict[str, object]]:
+        with self._io_events_lock:
+            events = list(self._io_events)
+            self._io_events.clear()
+        return events
+
     def _start_sync_thread(self):
         """Start background thread for async GPU->RAM sync."""
-        # 启动后台线程，用于异步将 GPU 数据 同步到 CPU RAM
+        # Start a background thread for asynchronous GPU-to-CPU synchronization.
         self.sync_running = True
-        self.sync_thread = threading.Thread(target=self._sync_worker, daemon=True) # 这里创建了线程，指定目标函数，并且daemon=True表示线程会随着主程序退出而退出
+        self.sync_thread = threading.Thread(target=self._sync_worker, daemon=True) # The daemon thread exits with the main process.
         self.sync_thread.start()
         self._log("[TieredCache] Async sync thread started")
 
@@ -178,34 +649,284 @@ class TieredCacheManager:
         if self.verbose:
             print(message)
 
+    @staticmethod
+    def _tensor_nbytes(tensor: torch.Tensor) -> int:
+        element_size = getattr(tensor, 'element_size', None)
+        bytes_per_element = int(element_size()) if callable(element_size) else 4
+        return int(tensor.numel()) * bytes_per_element
+
+    @classmethod
+    def _unique_storage_bytes(cls, tensors) -> int:
+        storages = {}
+        for tensor in tensors:
+            if tensor is None:
+                continue
+            try:
+                storage = tensor.untyped_storage()
+                key = (
+                    str(tensor.device),
+                    int(storage.data_ptr()),
+                    int(storage.nbytes()),
+                )
+                storages[key] = int(storage.nbytes())
+            except (AttributeError, RuntimeError):
+                storages[("tensor", id(tensor))] = cls._tensor_nbytes(tensor)
+        return sum(storages.values())
+
+    @staticmethod
+    def _clone_cache_block(tensor: torch.Tensor) -> torch.Tensor:
+        """Keep cache copies pageable. Only transfer slots need pinned storage."""
+        if not hasattr(tensor, 'device'):
+            return tensor.clone()
+        if tensor.device.type != 'cpu':
+            raise ValueError(
+                f"RAM cache requires CPU tensors, got device={tensor.device}"
+            )
+        alloc = diag.start() if diag.active and diag.sampled() else 0
+        owned = torch.empty(tuple(tensor.shape), dtype=tensor.dtype, device='cpu')
+        if alloc:
+            diag.end("cache.alloc_cpu_sample", alloc, size=owned.nbytes, span=True)
+            clone = diag.start()
+        owned.copy_(tensor)
+        if alloc:
+            diag.end("cache.clone_sample", clone, size=owned.nbytes)
+        return owned
+
+    def _store_cache_block_locked(
+        self,
+        block_id: int,
+        tensor: torch.Tensor,
+    ) -> None:
+        block_id = int(block_id)
+        self._resident_ram_bytes -= self._cache_entry_bytes.get(block_id, 0)
+        block_bytes = self._tensor_nbytes(tensor)
+        self.cache_data[block_id] = tensor
+        self.cache_data.move_to_end(block_id)
+        self._cache_entry_bytes[block_id] = block_bytes
+        self._resident_ram_bytes += block_bytes
+        if self._state_admission_listeners:
+            self._notify_state_listeners(
+                self._state_admission_listeners,
+                block_id,
+                int(self.block_versions.get(block_id, 0)),
+            )
+
+    def _pop_lru_cache_block_locked(self) -> Tuple[int, torch.Tensor]:
+        block_id, tensor = self.cache_data.popitem(last=False)
+        with self.state_payloads_lock:
+            self._invalidate_clean_state_locked(block_id)
+        self._resident_ram_bytes -= self._cache_entry_bytes.pop(block_id, 0)
+        return block_id, tensor
+
     def _lookup_cached_or_flushing(
         self,
         block_id: int,
         promote_flushing: bool = False,
     ) -> Tuple[Optional[torch.Tensor], Optional[str]]:
         """Return a RAM-resident block without touching SSD."""
-        with self.cache_lock:
+        self._check_storage_health()
+        lock = (diag.lock(self.cache_lock, "cache.lookup_sample")
+                if diag.active and diag.sampled() else self.cache_lock)
+        with lock:
             tensor = self.cache_data.get(block_id)
             if tensor is not None:
                 self.cache_data.move_to_end(block_id)
                 return tensor, 'cache'
 
-        with self.flushing_lock:
-            flushing_entry = self.flushing_buffer.get(block_id)
+            with self.flushing_lock:
+                flushing_entry = self.flushing_buffer.get(block_id)
+                if flushing_entry is None:
+                    return None, None
+                tensor, _, flushing_version = flushing_entry
+                if promote_flushing:
+                    cached_tensor = self.cache_data.get(block_id)
+                    if cached_tensor is not None:
+                        self.cache_data.move_to_end(block_id)
+                        return cached_tensor, 'cache'
+                    self._store_cache_block_locked(block_id, tensor)
+                    self.block_versions[block_id] = max(
+                        self.block_versions.get(block_id, 0),
+                        int(flushing_version),
+                    )
+                return tensor, 'flushing'
 
-        if flushing_entry is None:
-            return None, None
-
-        tensor, _, _ = flushing_entry
-        if promote_flushing:
-            with self.cache_lock:
+    def _publish_storage_block(
+        self,
+        block_id: int,
+        tensor: torch.Tensor,
+        loaded_version: int,
+        *,
+        promote_flushing: bool,
+    ) -> Tuple[Optional[torch.Tensor], bool, bool]:
+        """Publish one SSD result without replacing a newer RAM-known version."""
+        block_id = int(block_id)
+        loaded_version = int(loaded_version)
+        with self.cache_lock:
+            with self.flushing_lock:
+                known_version = int(self.block_versions.get(block_id, -1))
                 cached_tensor = self.cache_data.get(block_id)
-                if cached_tensor is not None:
+                flushing_entry = self.flushing_buffer.get(block_id)
+
+                if flushing_entry is not None:
+                    flushing_tensor, _, flushing_version = flushing_entry
+                    flushing_version = int(flushing_version)
+                    if (
+                        flushing_version >= loaded_version
+                        and flushing_version >= known_version
+                    ):
+                        if promote_flushing and cached_tensor is None:
+                            self._store_cache_block_locked(
+                                block_id,
+                                flushing_tensor,
+                            )
+                        self.block_versions[block_id] = max(
+                            known_version,
+                            flushing_version,
+                        )
+                        return flushing_tensor, False, False
+
+                if cached_tensor is not None and known_version >= loaded_version:
                     self.cache_data.move_to_end(block_id)
-                    return cached_tensor, 'cache'
-                self.cache_data[block_id] = tensor
-                self.cache_data.move_to_end(block_id)
-        return tensor, 'flushing'
+                    return cached_tensor, False, False
+
+                if known_version > loaded_version:
+                    return None, False, True
+
+                self._store_cache_block_locked(block_id, tensor)
+                self.block_versions[block_id] = loaded_version
+                return tensor, True, False
+
+    def _read_current_storage_blocks(
+        self,
+        block_ids: List[int],
+        *,
+        promote_flushing: bool,
+        max_attempts: int = 3,
+        diag_origin=None, diag_target=None,
+    ):
+        """Read and version-arbitrate SSD blocks, retrying stale completions."""
+        pending = sorted(set(int(block_id) for block_id in block_ids))
+        resolved: Dict[int, torch.Tensor] = {}
+        inserted = 0
+        physical_blocks = 0
+        physical_bytes = 0
+        read_elapsed = 0.0
+        materialize_elapsed = 0.0
+        read_start_ns = None
+        read_end_ns = None
+        read_attempts = 0
+
+        for _ in range(max_attempts):
+            if not pending:
+                break
+            attempt_start_ns = (
+                time.perf_counter_ns() if self.timeline_enabled else None
+            )
+            storage_call = diag.start()
+            read_start = time.perf_counter()
+            with tide_range("tide.io.ssd.read.service"):
+                loaded, loaded_versions = self._read_storage_blocks(pending)
+            storage_end = diag.start()
+            read_elapsed += time.perf_counter() - read_start
+            read_attempts += 1
+            if attempt_start_ns is not None:
+                if read_start_ns is None:
+                    read_start_ns = attempt_start_ns
+                read_end_ns = time.perf_counter_ns()
+            physical_blocks += len(loaded)
+            attempt_bytes = sum(
+                self._tensor_nbytes(tensor) for tensor in loaded.values()
+            )
+            physical_bytes += attempt_bytes
+            if storage_call:
+                diag.active.add("cache.storage_read", storage_call, storage_end, size=attempt_bytes,
+                                items=len(loaded), origin=diag_origin, target=diag_target, span=True)
+
+            retry = []
+            publish = diag.start()
+            materialize_start = time.perf_counter()
+            for block_id in pending:
+                tensor = loaded.get(block_id)
+                if tensor is None:
+                    retry.append(block_id)
+                    continue
+                selected, was_inserted, stale = self._publish_storage_block(
+                    block_id,
+                    tensor,
+                    int(loaded_versions.get(block_id, 0)),
+                    promote_flushing=promote_flushing,
+                )
+                if stale or selected is None:
+                    retry.append(block_id)
+                    continue
+                resolved[block_id] = selected
+                inserted += int(was_inserted)
+            materialize_elapsed += time.perf_counter() - materialize_start
+            diag.end("cache.publish", publish, items=len(loaded), size=attempt_bytes,
+                     origin=diag_origin, target=diag_target, span=True)
+            pending = retry
+
+        if pending:
+            known_versions = {
+                block_id: int(self.block_versions.get(block_id, -1))
+                for block_id in pending
+            }
+            storage_versions = self._storage_versions(pending)
+            raise RuntimeError(
+                "SSD read could not catch the latest RAM-known block versions: "
+                f"blocks={pending[:8]} known={known_versions} "
+                f"storage={storage_versions}"
+            )
+
+        return {
+            "blocks": resolved,
+            "inserted": inserted,
+            "physical_blocks": physical_blocks,
+            "physical_bytes": physical_bytes,
+            "read_elapsed": read_elapsed,
+            "materialize_elapsed": materialize_elapsed,
+            "read_start_ns": read_start_ns,
+            "read_end_ns": read_end_ns,
+            "read_attempts": read_attempts,
+        }
+
+    def _storage_versions(self, block_ids: List[int]) -> Dict[int, int]:
+        getter = getattr(self.storage, "get_block_versions", None)
+        if not callable(getter):
+            return {int(block_id): 0 for block_id in block_ids}
+        return {
+            int(block_id): int(version)
+            for block_id, version in getter(block_ids).items()
+        }
+
+    def _read_storage_blocks(
+        self,
+        block_ids: List[int],
+    ) -> Tuple[Dict[int, torch.Tensor], Dict[int, int]]:
+        reader = getattr(self.storage, "read_blocks_with_versions", None)
+        if callable(reader):
+            blocks, versions = reader(block_ids)
+            return blocks, {
+                int(block_id): int(version)
+                for block_id, version in versions.items()
+            }
+        blocks = self.storage.read_blocks(block_ids)
+        return blocks, self._storage_versions(list(blocks))
+
+    def get_block_versions(self, block_ids: List[int]) -> Dict[int, int]:
+        self._check_storage_health()
+        storage_missing = []
+        versions = {}
+        with self.cache_lock:
+            for raw_block_id in block_ids:
+                block_id = int(raw_block_id)
+                if block_id in self.block_versions:
+                    versions[block_id] = int(self.block_versions[block_id])
+                else:
+                    storage_missing.append(block_id)
+        if storage_missing:
+            versions.update(self._storage_versions(storage_missing))
+        return versions
 
     def _reserve_inflight_read(self, block_id: int) -> Tuple[threading.Event, bool]:
         """Reserve the right to read one block from SSD."""
@@ -231,10 +952,28 @@ class TieredCacheManager:
             event.set()
 
     def _wait_for_inflight_read(self, event: threading.Event) -> None:
+        waiting = diag.start()
         t0 = time.time()
-        event.wait()
+        with tide_range("tide.wait.inflight_read"):
+            event.wait()
         self.stats['inflight_wait_blocks'] += 1
         self.stats['inflight_wait_time'] += time.time() - t0
+        if waiting:
+            diag.end("param.inflight_wait", waiting, target=self._foreground_iteration)
+
+    def wait_for_prefetches(self) -> None:
+        """Wait until queued and in-flight future reads have completed."""
+        with tide_range("tide.wait.prefetch"):
+            if hasattr(self, "future_prefetch_queue"):
+                self.future_prefetch_queue.join()
+            while True:
+                with self.inflight_lock:
+                    events = list(self.inflight_reads.values())
+                if not events:
+                    return
+                for event in events:
+                    with tide_range("tide.wait.inflight_read"):
+                        event.wait()
 
     def _read_claimed_blocks(
         self,
@@ -266,37 +1005,125 @@ class TieredCacheManager:
         if not to_read:
             return 0, 0.0
 
-        t0 = time.time()
         try:
-            loaded = self.storage.read_blocks(to_read)
-            elapsed = time.time() - t0
+            loaded = self._read_current_storage_blocks(
+                to_read,
+                promote_flushing=False,
+            )
+            elapsed = float(loaded["read_elapsed"])
+            bytes_read = int(loaded["physical_bytes"])
+            read_blocks = int(loaded["physical_blocks"])
+            self.stats['urgent_storage_read_calls'] += 1
+            self.stats['urgent_storage_read_blocks'] += read_blocks
+            self.stats['urgent_storage_read_time'] += elapsed
+            self.stats['ssd_bytes_read_urgent'] += bytes_read
+            self._record_io_event(
+                operation="ssd_read_urgent",
+                tier="ssd",
+                origin_iteration=self._foreground_iteration,
+                target_iteration=self._foreground_iteration,
+                blocks=read_blocks,
+                bytes=bytes_read,
+                service_ms=elapsed * 1000.0,
+            )
 
-            with self.cache_lock:
-                for block_id, tensor in loaded.items():
-                    self.cache_data[block_id] = tensor
-                    self.cache_data.move_to_end(block_id)
-                    result[block_id] = tensor
+            result.update(loaded["blocks"])
 
-            return len(to_read), elapsed
+            return read_blocks, elapsed
         finally:
             self._complete_inflight_reads(to_read)
+
+    def _restore_failed_flush(
+        self,
+        dirty_blocks: Dict[int, torch.Tensor],
+        block_versions: Dict[int, int],
+        block_origin_iterations: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+    ) -> None:
+        """Return a failed or aborted flush batch to a retryable dirty state."""
+
+        with self.cache_lock:
+            for block_id, tensor in dirty_blocks.items():
+                failed_version = int(block_versions.get(block_id, 0))
+                current_version = int(self.block_versions.get(block_id, -1))
+                if block_id not in self.cache_data and current_version <= failed_version:
+                    self._store_cache_block_locked(block_id, tensor)
+                    self.block_versions[block_id] = failed_version
+                if current_version <= failed_version:
+                    self.dirty_set.add(block_id)
+                    failed_origin = (
+                        block_origin_iterations.get(block_id)
+                        if block_origin_iterations is not None
+                        else origin_iteration
+                    )
+                    if failed_origin is not None:
+                        self.block_origin_iterations[block_id] = int(failed_origin)
+        with self.flushing_lock:
+            for block_id in dirty_blocks:
+                failed_version = int(block_versions.get(block_id, 0))
+                current_entry = self.flushing_buffer.get(block_id)
+                if current_entry is not None and int(current_entry[2]) <= failed_version:
+                    self.flushing_buffer.pop(block_id, None)
 
     def _flush_dirty_blocks(
         self,
         dirty_blocks: Dict[int, torch.Tensor],
         block_versions: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
         mode: str = 'async',
     ):
         """Flush a batch of dirty blocks to SSD and clear flushing metadata."""
+        self._check_storage_health()
         if not dirty_blocks:
             return
 
         block_versions = block_versions or {}
+        barrier = self._state_flush_barrier
+        if barrier is not None:
+            try:
+                barrier(list(dirty_blocks.keys()))
+            except Exception as error:
+                # Never persist parameters without their paired optimizer
+                # state: abort this write and keep the blocks dirty for retry.
+                self._restore_failed_flush(
+                    dirty_blocks,
+                    block_versions,
+                    block_origin_iterations,
+                    origin_iteration,
+                )
+                print(
+                    f"[TieredCache] ERROR: state flush barrier failed for "
+                    f"{len(dirty_blocks)} blocks; kept them dirty for retry: {error}"
+                )
+                raise RuntimeError(
+                    f"state flush barrier failed: {error}"
+                ) from error
+
+        state_payloads = self._state_payloads_for_flush(dirty_blocks.keys(), block_versions)
+        gaussian_bytes_written = sum(
+            int(tensor.numel()) * int(tensor.element_size())
+            for tensor in dirty_blocks.values()
+        )
+        state_bytes_written = sum(
+            len(value[0].payload)
+            if isinstance(value[0], StatePayload)
+            else int(value[0].numel()) * int(value[0].element_size())
+            for value in state_payloads.values()
+        )
+        bytes_written = gaussian_bytes_written + state_bytes_written
         t0 = time.time()
         try:
-            self.storage.write_patch(dirty_blocks)
+            with tide_range("tide.io.ssd.write.service"):
+                write_kwargs = {"block_versions": block_versions or None}
+                if state_payloads:
+                    write_kwargs["block_states"] = state_payloads
+                (getattr(self.storage, "write_blocks", None) or self.storage.write_patch)(dirty_blocks, **write_kwargs)
             elapsed = time.time() - t0
+            if state_payloads:
+                self._forget_flushed_states(dirty_blocks.keys(), block_versions)
 
+            completed_state_notifications = []
             with self.flushing_lock:
                 for block_id in dirty_blocks.keys():
                     flushed_version = block_versions.get(block_id)
@@ -306,42 +1133,75 @@ class TieredCacheManager:
                     _, _, buffered_version = current_entry
                     if flushed_version is None or buffered_version <= flushed_version:
                         self.flushing_buffer.pop(block_id, None)
+                        if self._state_flush_complete_listeners:
+                            completed_state_notifications.append(
+                                (int(block_id), int(buffered_version))
+                            )
 
             with self.cache_lock:
                 for block_id in dirty_blocks.keys():
                     flushed_version = block_versions.get(block_id)
                     if flushed_version is None:
                         self.dirty_set.discard(block_id)
+                        self.block_origin_iterations.pop(block_id, None)
                         continue
                     if self.block_versions.get(block_id, 0) == flushed_version:
                         self.dirty_set.discard(block_id)
+                        self.block_origin_iterations.pop(block_id, None)
+
+            # A block can be re-promoted to RAM while its SSD write is in
+            # flight.  Notify the optimizer only when it is absent from both
+            # cache_data and flushing_buffer after the write completes.
+            if completed_state_notifications:
+                with self.cache_lock:
+                    still_cached = set(self.cache_data)
+                with self.flushing_lock:
+                    still_flushing = set(self.flushing_buffer)
+                for block_id, version in completed_state_notifications:
+                    if block_id not in still_cached and block_id not in still_flushing:
+                        self._notify_state_listeners(
+                            self._state_flush_complete_listeners,
+                            block_id,
+                            version,
+                        )
 
             self.stats['flushes'] += 1
             if mode == 'async':
                 self.stats['async_flush_jobs'] += 1
                 self.stats['async_flush_blocks'] += len(dirty_blocks)
                 self.stats['async_flush_time'] += elapsed
+                self.stats['ssd_bytes_written_async'] += bytes_written
+                self.stats['ssd_state_bytes_written_async'] += state_bytes_written
             else:
                 self.stats['sync_flush_jobs'] += 1
                 self.stats['sync_flush_blocks'] += len(dirty_blocks)
                 self.stats['sync_flush_time'] += elapsed
+                self.stats['ssd_bytes_written_sync'] += bytes_written
+                self.stats['ssd_state_bytes_written_sync'] += state_bytes_written
+            self.record_partitioned_io_events(
+                operation=f"ssd_write_{mode}",
+                tier="ssd",
+                block_tensors=dirty_blocks,
+                block_origin_iterations=block_origin_iterations,
+                origin_iteration=origin_iteration,
+                service_ms=elapsed * 1000.0,
+            )
         except Exception as e:
             print(f"[TieredCache] ERROR during SSD write: {e}")
-            with self.cache_lock:
-                for block_id, tensor in dirty_blocks.items():
-                    if block_id not in self.cache_data:
-                        self.cache_data[block_id] = tensor
-                        self.cache_data.move_to_end(block_id)
-                    self.dirty_set.add(block_id)
-            with self.flushing_lock:
-                for block_id in dirty_blocks.keys():
-                    self.flushing_buffer.pop(block_id, None)
+            self._restore_failed_flush(
+                dirty_blocks,
+                block_versions,
+                block_origin_iterations,
+                origin_iteration,
+            )
             raise
 
     def _enqueue_dirty_flush(
         self,
         dirty_blocks: Dict[int, torch.Tensor],
         block_versions: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
         reason: str = 'background',
     ) -> bool:
         """Schedule dirty RAM blocks for background SSD writeback."""
@@ -349,7 +1209,16 @@ class TieredCacheManager:
             return True
 
         try:
-            self.flush_queue.put_nowait((reason, dirty_blocks, block_versions or {}))
+            with tide_range("tide.io.ssd.write.submit"):
+                self.flush_queue.put_nowait(
+                    (
+                        reason,
+                        dirty_blocks,
+                        block_versions or {},
+                        None if origin_iteration is None else int(origin_iteration),
+                        block_origin_iterations or {},
+                    )
+                )
             self.stats['async_flush_requests'] += 1
             return True
         except Full:
@@ -361,12 +1230,33 @@ class TieredCacheManager:
         """Background worker for async RAM->SSD dirty block writeback."""
         while self.flush_running or not self.flush_queue.empty():
             try:
-                reason, dirty_blocks, block_versions = self.flush_queue.get(timeout=0.1)
+                item = self.flush_queue.get(timeout=0.1)
             except Empty:
                 continue
 
             try:
-                self._flush_dirty_blocks(dirty_blocks, block_versions=block_versions, mode='async')
+                if len(item) == 5:
+                    (
+                        reason,
+                        dirty_blocks,
+                        block_versions,
+                        origin_iteration,
+                        block_origin_iterations,
+                    ) = item
+                elif len(item) == 4:
+                    reason, dirty_blocks, block_versions, origin_iteration = item
+                    block_origin_iterations = None
+                else:
+                    reason, dirty_blocks, block_versions = item
+                    origin_iteration = None
+                    block_origin_iterations = None
+                self._flush_dirty_blocks(
+                    dirty_blocks,
+                    block_versions=block_versions,
+                    origin_iteration=origin_iteration,
+                    block_origin_iterations=block_origin_iterations,
+                    mode='async',
+                )
             except Exception as e:
                 print(f"[TieredCache] Flush worker error ({reason}): {e}")
             finally:
@@ -376,31 +1266,136 @@ class TieredCacheManager:
         """Background worker for SSD->RAM future block prefetch."""
         while self.future_prefetch_running or not self.future_prefetch_queue.empty():
             try:
-                block_ids = self.future_prefetch_queue.get(timeout=0.1)
+                item = self.future_prefetch_queue.get(timeout=0.1)
             except Empty:
                 continue
 
+            enqueue_ns = None
+            if (
+                isinstance(item, tuple)
+                and len(item) == 4
+                and isinstance(item[2], (list, tuple, set))
+            ):
+                origin_iteration, target_iteration, block_ids, enqueue_ns = item
+            elif (
+                isinstance(item, tuple)
+                and len(item) == 3
+                and isinstance(item[2], (list, tuple, set))
+            ):
+                origin_iteration, target_iteration, block_ids = item
+            elif (
+                isinstance(item, tuple)
+                and len(item) == 2
+                and isinstance(item[1], (list, tuple, set))
+            ):
+                origin_iteration, target_iteration, block_ids = None, item[0], item[1]
+            else:
+                origin_iteration, target_iteration, block_ids = None, None, item
             block_ids = [int(block_id) for block_id in block_ids]
+            if diag.active and enqueue_ns is not None:
+                diag.end("cache.queue", enqueue_ns, items=len(block_ids), origin=origin_iteration,
+                         target=target_iteration, span=True)
+            paired = diag.start()
+            with tide_range("tide.io.ssd.state.prefetch"):
+                self._prefetch_states_for(block_ids)
+            diag.end("cache.paired_state", paired, items=len(block_ids), origin=origin_iteration,
+                     target=target_iteration)
+            dequeue_ns = (
+                time.perf_counter_ns() if self.timeline_enabled else None
+            )
+            if enqueue_ns is not None and dequeue_ns is not None:
+                self._record_io_event(
+                    operation="prefetch_queue_wait",
+                    tier="cpu_queue",
+                    lane="cpu",
+                    origin_iteration=origin_iteration,
+                    target_iteration=target_iteration,
+                    blocks=len(block_ids),
+                    bytes=0,
+                    service_ms=(dequeue_ns - int(enqueue_ns)) / 1e6,
+                    start_ns=int(enqueue_ns),
+                    end_ns=dequeue_ns,
+                )
             loaded_count = 0
             t0 = time.time()
             try:
                 to_load = []
                 for block_id in block_ids:
-                    tensor, _ = self._lookup_cached_or_flushing(block_id, promote_flushing=True)
+                    with tide_range("tide.cpu.cache.lookup"):
+                        tensor, _ = self._lookup_cached_or_flushing(
+                            block_id, promote_flushing=True
+                        )
                     if tensor is None:
                         to_load.append(block_id)
 
                 if to_load:
-                    loaded = self.storage.read_blocks(to_load)
-                    with self.cache_lock:
-                        for block_id, tensor in loaded.items():
-                            with self.flushing_lock:
-                                if block_id in self.flushing_buffer:
-                                    continue
-                            if block_id not in self.cache_data:
-                                self.cache_data[block_id] = tensor
-                                self.cache_data.move_to_end(block_id)
-                                loaded_count += 1
+                    loaded = self._read_current_storage_blocks(
+                        to_load,
+                        promote_flushing=True,
+                        diag_origin=origin_iteration, diag_target=target_iteration,
+                    )
+                    read_elapsed = float(loaded["read_elapsed"])
+                    bytes_read = int(loaded["physical_bytes"])
+                    read_blocks = int(loaded["physical_blocks"])
+                    materialize_elapsed = float(
+                        loaded["materialize_elapsed"]
+                    )
+                    self.stats['future_storage_read_calls'] += 1
+                    self.stats['future_storage_read_blocks'] += read_blocks
+                    self.stats['future_storage_read_time'] += read_elapsed
+                    self.stats['ssd_bytes_read_future'] += bytes_read
+                    read_event = {
+                        "operation": "ssd_read_future",
+                        "tier": "ssd",
+                        "origin_iteration": origin_iteration,
+                        "target_iteration": target_iteration,
+                        "blocks": read_blocks,
+                        "bytes": bytes_read,
+                        "service_ms": read_elapsed * 1000.0,
+                    }
+                    if (
+                        self.timeline_enabled
+                        and int(loaded["read_attempts"]) == 1
+                        and loaded["read_start_ns"] is not None
+                    ):
+                        read_event.update(
+                            lane="ssd",
+                            start_ns=int(loaded["read_start_ns"]),
+                            end_ns=int(loaded["read_end_ns"]),
+                        )
+                    self._record_io_event(**read_event)
+                    self._record_io_event(
+                        operation="cpu_materialize_future",
+                        tier="cpu_cache",
+                        origin_iteration=origin_iteration,
+                        target_iteration=target_iteration,
+                        blocks=len(loaded["blocks"]),
+                        bytes=sum(
+                            self._tensor_nbytes(tensor)
+                            for tensor in loaded["blocks"].values()
+                        ),
+                        service_ms=materialize_elapsed * 1000.0,
+                    )
+                    loaded_count += int(loaded["inserted"])
+                    self.stats['future_materialize_time'] += materialize_elapsed
+
+                cache_ready_ns = (
+                    time.perf_counter_ns() if self.timeline_enabled else None
+                )
+                if enqueue_ns is not None and cache_ready_ns is not None:
+                    self._record_io_event(
+                        operation="prefetch_end_to_end",
+                        tier="ssd_to_ram",
+                        lane="cpu",
+                        origin_iteration=origin_iteration,
+                        target_iteration=target_iteration,
+                        blocks=len(block_ids),
+                        bytes=0,
+                        service_ms=(cache_ready_ns - int(enqueue_ns)) / 1e6,
+                        start_ns=int(enqueue_ns),
+                        end_ns=cache_ready_ns,
+                        status="cache_ready",
+                    )
 
                 elapsed = time.time() - t0
                 self.stats['future_prefetch_jobs'] += 1
@@ -408,12 +1403,35 @@ class TieredCacheManager:
                 self.stats['future_prefetch_time'] += elapsed
                 if loaded_count:
                     self.stats['prefetches'] += int(loaded_count)
+                eviction = diag.start()
                 self._maybe_evict()
+                diag.end("cache.prefetch_evict", eviction, items=loaded_count,
+                         origin=origin_iteration, target=target_iteration)
             except Exception as e:
+                failed_ns = (
+                    time.perf_counter_ns() if self.timeline_enabled else None
+                )
+                if enqueue_ns is not None and failed_ns is not None:
+                    self._record_io_event(
+                        operation="prefetch_end_to_end",
+                        tier="ssd_to_ram",
+                        lane="cpu",
+                        origin_iteration=origin_iteration,
+                        target_iteration=target_iteration,
+                        blocks=len(block_ids),
+                        bytes=0,
+                        service_ms=(failed_ns - int(enqueue_ns)) / 1e6,
+                        start_ns=int(enqueue_ns),
+                        end_ns=failed_ns,
+                        status="failed",
+                    )
                 self.stats['future_prefetch_errors'] += 1
                 print(f"[TieredCache] Future prefetch worker error: {e}")
             finally:
+                waking = diag.start()
                 self._complete_inflight_reads(block_ids)
+                diag.end("cache.notify", waking, items=len(block_ids), origin=origin_iteration,
+                         target=target_iteration, span=True)
                 with self.future_lock:
                     for block_id in block_ids:
                         self.future_pending.discard(block_id)
@@ -424,23 +1442,23 @@ class TieredCacheManager:
         """Background worker for async D2H transfers."""
         while self.sync_running:
             try:
-                # Get sync request (timeout to allow shutdown), 生产者/主线程是sync_from_gpu
-                item = self.sync_queue.get(timeout=0.1) # 这是一个阻塞操作，如果队列空，线程会在这里暂停 (挂起)，不消耗cpu，一旦sync_from_gpu中有数据，线程会被唤醒，继续执行. 每0.1秒检查一次sync_running标志，确保能shutdown
+                # Get a sync request (the timeout allows shutdown); sync_from_gpu is the producer.
+                item = self.sync_queue.get(timeout=0.1) # Block without consuming CPU while the queue is empty, then check sync_running every 0.1 seconds.
                 block_id, gpu_tensor, cuda_stream = item
 
-                # Wait for CUDA stream to finish
                 if cuda_stream is not None:
-                    cuda_stream.synchronize()
+                    with tide_range("tide.wait.gpu_writeback"):
+                        cuda_stream.synchronize()
 
-                # Copy to CPU (pinned memory for faster transfer)
-                cpu_tensor = gpu_tensor.cpu().clone()
+                with tide_range("tide.gpu.writeback.d2h"):
+                    # Copy to CPU (pinned memory for faster transfer)
+                    cpu_tensor = gpu_tensor.cpu().clone()
 
                 # Update cache
                 with self.cache_lock:
-                    self.cache_data[block_id] = cpu_tensor
-                    self.cache_data.move_to_end(block_id)  # Mark as recently used
+                    self._store_cache_block_locked(block_id, cpu_tensor)
                     self.block_versions[block_id] = self.block_versions.get(block_id, 0) + 1
-                    self.dirty_set.add(block_id) # 标记为脏，也就是修改过，未来需要写回SSD
+                    self.dirty_set.add(block_id) # Mark as dirty so it is written back to SSD.
 
                 self.stats['syncs'] += 1
 
@@ -452,7 +1470,7 @@ class TieredCacheManager:
             except Exception as e:
                 print(f"[TieredCache] Sync worker error: {e}")
 
-    def sync_from_gpu( # TODO: 这段代码认为 Adam 在GPU上进行，GPU更新完了，把结果传回CPU，但是我们的想法是：如果是 CPU 优化，流程会是：GPU 算梯度 -> 梯度传回 CPU -> CPU 做 Adam 更新
+    def sync_from_gpu( # TODO: This assumes Adam runs on the GPU and updated values return to the CPU; a CPU optimizer would send gradients to the CPU and update them there.
         self,
         block_ids: List[int],
         gpu_tensors: List[torch.Tensor],
@@ -503,17 +1521,17 @@ class TieredCacheManager:
         modified blocks are staged in the warm RAM cache before background SSD
         writeback is scheduled.
         """
+        self._check_storage_health()
         if not block_tensors:
             return 0
 
         staged = 0
         with self.cache_lock:
             for block_id, tensor in block_tensors.items():
-                cached_tensor = tensor.clone() if clone else tensor
+                cached_tensor = self._clone_cache_block(tensor)
                 if not self._is_valid_block_tensor(block_id, cached_tensor, 'upsert_dirty_blocks'):
                     continue
-                self.cache_data[block_id] = cached_tensor
-                self.cache_data.move_to_end(block_id)
+                self._store_cache_block_locked(block_id, cached_tensor)
                 self.block_versions[block_id] = self.block_versions.get(block_id, 0) + 1
                 self.dirty_set.add(block_id)
                 staged += 1
@@ -521,14 +1539,15 @@ class TieredCacheManager:
         self._maybe_evict()
         return staged
 
-    def upsert_dirty_block_batch(self, block_tensors: Dict[int, torch.Tensor]) -> int:
-        """Own one contiguous copy of a staged writeback batch.
-
-        The incoming tensors are ordered views into one reusable pinned slab.
-        Cache entries become views into a single cache-owned slab, avoiding one
-        allocation and clone per block while preserving ownership after the
-        producer reuses its staging slot.
-        """
+    def upsert_dirty_block_batch(
+        self,
+        block_tensors: Dict[int, torch.Tensor],
+        block_versions: Optional[Dict[int, int]] = None,
+        origin_iteration: Optional[int] = None,
+        block_origin_iterations: Optional[Dict[int, int]] = None,
+    ) -> int:
+        """Copy staged writeback views into independently owned cache blocks."""
+        self._check_storage_health()
         if not block_tensors:
             return 0
 
@@ -542,57 +1561,46 @@ class TieredCacheManager:
         if not items:
             return 0
 
-        total_rows = sum(int(tensor.shape[0]) for _, tensor in items)
-        first = items[0][1]
-        try:
-            owned = torch.empty(
-                (total_rows, self.point_dim),
-                dtype=first.dtype,
-                pin_memory=bool(first.is_pinned()),
-            )
-        except RuntimeError:
-            owned = torch.empty(
-                (total_rows, self.point_dim), dtype=first.dtype
-            )
-
-        same_storage = all(
-            tensor.untyped_storage().data_ptr()
-            == first.untyped_storage().data_ptr()
-            for _, tensor in items
-        )
-        contiguous_offsets = same_storage
-        expected_offset = int(first.storage_offset())
-        for _, tensor in items:
-            contiguous_offsets = contiguous_offsets and (
-                tensor.is_contiguous()
-                and int(tensor.storage_offset()) == expected_offset
-            )
-            expected_offset += int(tensor.numel())
-
-        if contiguous_offsets:
-            source = first.as_strided(
-                (total_rows, self.point_dim),
-                (self.point_dim, 1),
-                storage_offset=int(first.storage_offset()),
-            )
-            owned.copy_(source)
-        else:
-            offset = 0
-            for _, tensor in items:
-                row_count = int(tensor.shape[0])
-                owned[offset:offset + row_count].copy_(tensor)
-                offset += row_count
+        candidates = []
+        with diag.lock(self.cache_lock, "cache.commit_check"):
+            for block_id, tensor in items:
+                current_version = int(self.block_versions.get(block_id, 0))
+                incoming_version = (
+                    current_version + 1
+                    if block_versions is None
+                    else int(block_versions[block_id])
+                )
+                if incoming_version > current_version:
+                    candidates.append(
+                        (block_id, tensor, incoming_version)
+                    )
+        cloning = diag.start()
+        candidates = [
+            (block_id, self._clone_cache_block(tensor), incoming_version)
+            for block_id, tensor, incoming_version in candidates
+        ]
+        diag.end("cache.commit_clone", cloning, items=len(candidates), span=True)
 
         staged = 0
-        offset = 0
-        with self.cache_lock:
-            for block_id, tensor in items:
-                row_count = int(tensor.shape[0])
-                self.cache_data[block_id] = owned[offset:offset + row_count]
-                self.cache_data.move_to_end(block_id)
-                self.block_versions[block_id] = self.block_versions.get(block_id, 0) + 1
+        with diag.lock(self.cache_lock, "cache.commit_publish"):
+            for block_id, owned, incoming_version in candidates:
+                current_version = int(self.block_versions.get(block_id, 0))
+                if incoming_version <= current_version:
+                    continue
+                self._store_cache_block_locked(block_id, owned)
+                self.block_versions[block_id] = incoming_version
+                if (self._pending_extent_versions
+                        and block_id not in self._snapshot_versions
+                        and self._pending_extent_versions.get(block_id) == incoming_version):
+                    self._pending_extent_versions.pop(block_id)
+                block_origin = (
+                    block_origin_iterations.get(block_id)
+                    if block_origin_iterations is not None
+                    else origin_iteration
+                )
+                if block_origin is not None:
+                    self.block_origin_iterations[block_id] = int(block_origin)
                 self.dirty_set.add(block_id)
-                offset += row_count
                 staged += 1
 
         self._maybe_evict()
@@ -600,14 +1608,18 @@ class TieredCacheManager:
 
     def submit_dirty_blocks(self, block_ids: List[int], clone: bool = True, reason: str = 'paper_writeback') -> int:
         """Submit dirty RAM blocks for asynchronous SSD writeback."""
+        self._check_storage_health()
         if not block_ids:
             return 0
 
         dirty_blocks: Dict[int, torch.Tensor] = {}
         dirty_versions: Dict[int, int] = {}
+        dirty_origins: Dict[int, int] = {}
 
         with self.cache_lock:
             for block_id in block_ids:
+                if block_id in self._pending_extent_versions:
+                    continue
                 if block_id not in self.cache_data or block_id not in self.dirty_set:
                     continue
                 tensor = self.cache_data[block_id]
@@ -616,6 +1628,10 @@ class TieredCacheManager:
                     continue
                 dirty_blocks[block_id] = tensor.clone() if clone else tensor
                 dirty_versions[block_id] = self.block_versions.get(block_id, 0)
+                if block_id in self.block_origin_iterations:
+                    dirty_origins[block_id] = int(
+                        self.block_origin_iterations[block_id]
+                    )
 
         if not dirty_blocks:
             return 0
@@ -628,9 +1644,19 @@ class TieredCacheManager:
                 if existing is None or existing[2] <= version:
                     self.flushing_buffer[block_id] = (tensor, current_time, version)
 
-        enqueued = self._enqueue_dirty_flush(dirty_blocks, block_versions=dirty_versions, reason=reason)
+        enqueued = self._enqueue_dirty_flush(
+            dirty_blocks,
+            block_versions=dirty_versions,
+            block_origin_iterations=dirty_origins,
+            reason=reason,
+        )
         if not enqueued:
-            self._flush_dirty_blocks(dirty_blocks, block_versions=dirty_versions, mode='sync')
+            self._flush_dirty_blocks(
+                dirty_blocks,
+                block_versions=dirty_versions,
+                block_origin_iterations=dirty_origins,
+                mode='sync',
+            )
 
         return len(dirty_blocks)
 
@@ -649,6 +1675,7 @@ class TieredCacheManager:
         Returns:
             Dictionary mapping block_id -> tensor (CPU)
         """
+        self._check_storage_health()
         result = {}
         cache_hits = []
         read_ids = []
@@ -663,7 +1690,8 @@ class TieredCacheManager:
                 continue
             seen_block_ids.add(block_id)
 
-            tensor, source = self._lookup_cached_or_flushing(block_id)
+            with tide_range("tide.cpu.cache.lookup"):
+                tensor, source = self._lookup_cached_or_flushing(block_id)
             if tensor is not None:
                 result[block_id] = tensor
                 cache_hits.append(block_id)
@@ -689,7 +1717,8 @@ class TieredCacheManager:
             next_wait_entries = []
             for block_id, event in wait_entries:
                 self._wait_for_inflight_read(event)
-                tensor, source = self._lookup_cached_or_flushing(block_id)
+                with tide_range("tide.cpu.cache.lookup"):
+                    tensor, source = self._lookup_cached_or_flushing(block_id)
                 if tensor is not None:
                     result[block_id] = tensor
                     cache_hits.append(block_id)
@@ -731,8 +1760,14 @@ class TieredCacheManager:
 
         return result
 
-    def prefetch_future(self, block_ids: List[int]) -> int:
+    def prefetch_future(
+        self,
+        block_ids: List[int],
+        *,
+        target_iteration: Optional[int] = None,
+    ) -> int:
         """Prefetch future blocks in background without blocking urgent fetches."""
+        self._check_storage_health()
         to_prefetch = []
         skipped = 0
 
@@ -746,9 +1781,12 @@ class TieredCacheManager:
                 with self.flushing_lock:
                     flushing_entry = self.flushing_buffer.get(block_id)
                 if flushing_entry is not None:
-                    tensor, _, _ = flushing_entry
-                    self.cache_data[block_id] = tensor
-                    self.cache_data.move_to_end(block_id)
+                    tensor, _, version = flushing_entry
+                    self._store_cache_block_locked(block_id, tensor)
+                    self.block_versions[block_id] = max(
+                        self.block_versions.get(block_id, 0),
+                        int(version),
+                    )
                     skipped += 1
                     continue
 
@@ -768,8 +1806,31 @@ class TieredCacheManager:
         if not to_prefetch:
             return 0
 
+        enqueue_ns = time.perf_counter_ns() if self.timeline_enabled else (diag.start() or None)
         try:
-            self.future_prefetch_queue.put_nowait(to_prefetch)
+            item = (
+                    self._foreground_iteration,
+                    None if target_iteration is None else int(target_iteration),
+                    to_prefetch,
+                )
+            if enqueue_ns is not None:
+                item += (enqueue_ns,)
+            with tide_range("tide.io.ssd.read.submit"):
+                self.future_prefetch_queue.put_nowait(item)
+            if self.timeline_enabled and enqueue_ns is not None:
+                self._record_io_event(
+                    operation="prefetch_hint_enqueue",
+                    tier="cpu_queue",
+                    lane="cpu",
+                    origin_iteration=self._foreground_iteration,
+                    target_iteration=target_iteration,
+                    blocks=len(to_prefetch),
+                    bytes=0,
+                    service_ms=0.0,
+                    start_ns=enqueue_ns,
+                    end_ns=enqueue_ns,
+                    status="submitted",
+                )
             self.stats['future_prefetch_submitted'] += len(to_prefetch)
             self.stats['future_prefetch_reserved'] += len(to_prefetch)
             return len(to_prefetch)
@@ -778,6 +1839,21 @@ class TieredCacheManager:
             with self.future_lock:
                 for block_id in to_prefetch:
                     self.future_pending.discard(block_id)
+            if enqueue_ns is not None:
+                dropped_ns = time.perf_counter_ns()
+                self._record_io_event(
+                    operation="prefetch_hint_enqueue",
+                    tier="cpu_queue",
+                    lane="cpu",
+                    origin_iteration=self._foreground_iteration,
+                    target_iteration=target_iteration,
+                    blocks=len(to_prefetch),
+                    bytes=0,
+                    service_ms=(dropped_ns - enqueue_ns) / 1e6,
+                    start_ns=enqueue_ns,
+                    end_ns=dropped_ns,
+                    status="dropped_queue_full",
+                )
             self.stats['future_prefetch_dropped'] += len(to_prefetch)
             print(f"[TieredCache] Future prefetch queue full; dropped {len(to_prefetch)} blocks")
             return 0
@@ -788,16 +1864,35 @@ class TieredCacheManager:
         threshold_bytes = self.max_ram_bytes * self.eviction_threshold
 
         if current_usage > threshold_bytes:
-            # Calculate how much to evict (evict 20% of cache)
-            target_evict = int(len(self.cache_data) * 0.2)
-            self.evict_and_flush(num_blocks=target_evict)
+            # Match upstream: reclaim 20% of the current cache block count,
+            # leaving headroom before the next automatic eviction.
+            self.evict_and_flush()
 
     def _get_ram_usage(self) -> int:
-        """Get current RAM usage by cache."""
+        """Get physical bytes owned by resident cache entries."""
         with self.cache_lock:
-            return len(self.cache_data) * self.bytes_per_block
+            return int(self._resident_ram_bytes)
 
-    def evict_and_flush(self, num_blocks: Optional[int] = None):
+    def _get_flushing_ram_usage(self) -> int:
+        with self.flushing_lock:
+            return self._unique_storage_bytes(
+                entry[0] for entry in self.flushing_buffer.values()
+            )
+
+    def _get_managed_ram_usage(self) -> int:
+        with self.cache_lock:
+            with self.flushing_lock:
+                tensors = list(self.cache_data.values())
+                tensors.extend(
+                    entry[0] for entry in self.flushing_buffer.values()
+                )
+                return self._unique_storage_bytes(tensors)
+
+    def evict_and_flush(
+        self,
+        num_blocks: Optional[int] = None,
+        target_ram_bytes: Optional[int] = None,
+    ):
         """
         Evict blocks from RAM cache using LRU policy.
 
@@ -813,54 +1908,118 @@ class TieredCacheManager:
         Args:
             num_blocks: Number of blocks to evict (default: evict 20% of cache)
         """
-        if num_blocks is None:
+        if num_blocks is None and target_ram_bytes is None:
             num_blocks = max(1, int(len(self.cache_data) * 0.2))
 
         victims = []
+        clean_victims = []
         dirty_victims = {}
         dirty_versions = {}
+        dirty_origins = {}
 
-        with self.cache_lock:
+        eviction = diag.start()
+        with diag.lock(self.cache_lock, "cache.evict"):
+            resident_bytes = int(self._resident_ram_bytes)
+            max_victims = (
+                len(self.cache_data)
+                if num_blocks is None
+                else min(int(num_blocks), len(self.cache_data))
+            )
             # Select victims from LRU tail
-            for _ in range(min(num_blocks, len(self.cache_data))):
-                if not self.cache_data:
+            for _ in range(len(self.cache_data)):
+                if len(victims) >= max_victims:
+                    break
+                if (
+                    target_ram_bytes is not None
+                    and resident_bytes <= int(target_ram_bytes)
+                ):
                     break
 
+                if self._pending_extent_versions:
+                    oldest = next(iter(self.cache_data))
+                    if oldest in self._pending_extent_versions:
+                        self.cache_data.move_to_end(oldest)
+                        continue
                 # Pop from front (oldest)
-                block_id, tensor = self.cache_data.popitem(last=False)
+                block_id, tensor = self._pop_lru_cache_block_locked()
                 victims.append(block_id)
+                resident_bytes -= self._tensor_nbytes(tensor)
 
-                # Check if dirty
-                if block_id in self.dirty_set:
+                # Check if dirty (a block carrying an attached state payload
+                # must also be written so the pair stays in one patch).
+                with self.state_payloads_lock:
+                    has_state = block_id in self.state_payloads
+                pending = self._state_pending_predicate
+                if not has_state and pending is not None:
+                    # An encode still in flight means the payload is not
+                    # attached yet; write the block back so its state lands in
+                    # the same patch.  The flush barrier waits for the encode.
+                    has_state = bool(pending(block_id))
+                if block_id in self.dirty_set or has_state:
                     if not self._is_valid_block_tensor(block_id, tensor, 'evict_and_flush'):
                         self.dirty_set.discard(block_id)
                         continue
                     dirty_victims[block_id] = tensor
-                    dirty_versions[block_id] = self.block_versions.get(block_id, 0)
-        
-        # [FIX] Move dirty victims to flushing buffer BEFORE releasing lock
-        # This ensures prefetch can find them during SSD write
-        if dirty_victims:
-            with self.flushing_lock:
-                current_time = time.time()
-                for block_id, tensor in dirty_victims.items():
-                    version = dirty_versions.get(block_id, self.block_versions.get(block_id, 0))
-                    self.flushing_buffer[block_id] = (tensor, current_time, version)
+                    version = int(self.block_versions.get(block_id, 0))
+                    if block_id not in self.dirty_set:
+                        version += 1
+                        self.block_versions[block_id] = version
+                        self.dirty_set.add(block_id)
+                    dirty_versions[block_id] = version
+                    if block_id in self.block_origin_iterations:
+                        dirty_origins[block_id] = int(
+                            self.block_origin_iterations[block_id]
+                        )
+                    # Publish under cache_lock so readers cannot observe a gap.
+                    with self.flushing_lock:
+                        version = int(dirty_versions[block_id])
+                        existing = self.flushing_buffer.get(block_id)
+                        if existing is None or int(existing[2]) <= version:
+                            self.flushing_buffer[block_id] = (
+                                tensor,
+                                time.time(),
+                                version,
+                            )
+                elif self._state_eviction_listeners:
+                    clean_victims.append(
+                        (int(block_id), int(self.block_versions.get(block_id, 0)))
+                    )
+
+        for block_id, version in clean_victims:
+            self._notify_state_listeners(
+                self._state_eviction_listeners,
+                block_id,
+                version,
+            )
 
         # Flush dirty blocks to SSD on the background writeback worker.
         if dirty_victims:
-            enqueued = self._enqueue_dirty_flush(dirty_victims, block_versions=dirty_versions, reason='evict')
+            enqueued = self._enqueue_dirty_flush(
+                dirty_victims,
+                block_versions=dirty_versions,
+                block_origin_iterations=dirty_origins,
+                reason='evict',
+            )
             if not enqueued:
-                self._flush_dirty_blocks(dirty_victims, block_versions=dirty_versions, mode='sync')
+                self._flush_dirty_blocks(
+                    dirty_victims,
+                    block_versions=dirty_versions,
+                    block_origin_iterations=dirty_origins,
+                    mode='sync',
+                )
 
         self.stats['evictions'] += len(victims)
+        diag.end("cache.eviction", eviction, items=len(victims), span=True)
 
         if victims:
             print(f"[TieredCache] Evicted {len(victims)} blocks ({len(dirty_victims)} dirty)")
 
     def flush_all_dirty(self):
         """Flush all dirty blocks to SSD (e.g., at end of epoch)."""
+        self._check_storage_health()
         with self.cache_lock:
+            if self._pending_extent_versions:
+                raise RuntimeError("cannot flush incomplete parameter/state writebacks")
             dirty_blocks = {
                 block_id: self.cache_data[block_id]
                 for block_id in self.dirty_set
@@ -869,6 +2028,11 @@ class TieredCacheManager:
             dirty_versions = {
                 block_id: self.block_versions.get(block_id, 0)
                 for block_id in dirty_blocks.keys()
+            }
+            dirty_origins = {
+                block_id: int(self.block_origin_iterations[block_id])
+                for block_id in dirty_blocks
+                if block_id in self.block_origin_iterations
             }
 
         if dirty_blocks:
@@ -880,7 +2044,16 @@ class TieredCacheManager:
                     version = dirty_versions.get(block_id, self.block_versions.get(block_id, 0))
                     self.flushing_buffer[block_id] = (tensor, current_time, version)
 
-            self._flush_dirty_blocks(dirty_blocks, block_versions=dirty_versions, mode='sync')
+            self._flush_dirty_blocks(
+                dirty_blocks,
+                block_versions=dirty_versions,
+                block_origin_iterations=dirty_origins,
+                mode='sync',
+            )
+
+    def get_io_counters(self) -> Dict[str, float]:
+        """Constant-size hot-path counters; deliberately no cache walk or lock."""
+        return dict(self.stats)
 
     def get_stats(self) -> Dict:
         """Get cache statistics."""
@@ -891,6 +2064,8 @@ class TieredCacheManager:
         
         with self.flushing_lock:
             flushing_count = len(self.flushing_buffer)
+        flushing_ram_usage_mb = self._get_flushing_ram_usage() / 1024 / 1024
+        managed_ram_usage_mb = self._get_managed_ram_usage() / 1024 / 1024
 
         flush_queue_size = self.flush_queue.qsize() if hasattr(self, 'flush_queue') else 0
         future_queue_size = self.future_prefetch_queue.qsize() if hasattr(self, 'future_prefetch_queue') else 0
@@ -916,6 +2091,8 @@ class TieredCacheManager:
             'future_prefetch_pending': future_pending_count,
             'inflight_read_blocks': inflight_read_count,
             'ram_usage_mb': ram_usage_mb,
+            'flushing_ram_usage_mb': flushing_ram_usage_mb,
+            'managed_ram_usage_mb': managed_ram_usage_mb,
             'hit_rate': hit_rate,
             'max_ram_mb': self.max_ram_bytes / 1024 / 1024
         }
@@ -957,6 +2134,13 @@ class TieredCacheManager:
                 break
 
             time.sleep(0.1)
+
+        with self.state_payloads_lock:
+            self.state_payloads.clear()
+            self._state_payload_bytes = 0
+            self._clean_state_cache_epoch += 1
+            self._clean_state_read_cache.clear()
+            self._clean_state_cache_bytes = 0
 
         stats = self.get_stats()
         print(

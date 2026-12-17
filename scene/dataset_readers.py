@@ -62,6 +62,24 @@ class SceneInfo(NamedTuple):
     ply_path: str
 
 
+def _resolve_city_ply_path(
+    path, dense_ply_file, resume_source_ply, *, allow_missing=False
+):
+    ply_path = dense_ply_file or resume_source_ply
+    if ply_path:
+        return ply_path
+
+    ply_candidates = glob.glob(os.path.join(path, "*.ply"))
+    if ply_candidates:
+        return ply_candidates[0]
+    if allow_missing:
+        return ""
+    raise FileNotFoundError(
+        f"No ply file found in {path}. "
+        "Pass --dense_ply_file to specify the point cloud explicitly."
+    )
+
+
 def _sample_frames_for_debug(frames, max_cameras: int, mode: str):
     """Subsample camera frames for faster smoke/debug runs."""
     if max_cameras is None or max_cameras <= 0 or len(frames) <= max_cameras:
@@ -107,7 +125,14 @@ def _city_frame_cache_key(frame_ref, mode):
     return (PurePosixPath(mode) / relative_path).as_posix()
 
 
-def _resolve_city_frame_image(path, transformsfile, frame, mode):
+def _resolve_city_frame_image(
+    path,
+    transformsfile,
+    frame,
+    mode,
+    *,
+    check_exists=True,
+):
     frame_ref = _get_city_frame_ref(frame)
     frame_ref_str = str(frame_ref)
     cache_key = _city_frame_cache_key(frame_ref, mode)
@@ -137,7 +162,7 @@ def _resolve_city_frame_image(path, transformsfile, frame, mode):
             seen.add(normalized)
 
     for candidate in normalized_candidates:
-        if os.path.exists(candidate):
+        if not check_exists or os.path.exists(candidate):
             return candidate, os.path.basename(frame_ref_str), cache_key
 
     return normalized_candidates[0], os.path.basename(frame_ref_str), cache_key
@@ -456,6 +481,18 @@ def readCamerasFromTransformsCity(
     except:
         fovx = None
 
+    metadata_width = int(transforms.get("w", 0) or 0)
+    metadata_height = int(transforms.get("h", 0) or 0)
+    has_metadata_image_size = metadata_width > 0 and metadata_height > 0
+    decoded_cache_ready = (
+        str(getattr(args, "dataset_cache_and_stream_mode", ""))
+        == "load_from_disk_on_demand"
+        and bool(getattr(args, "decode_dataset_path", ""))
+        and os.path.isdir(
+            os.path.join(str(args.decode_dataset_path), "dataset_raw")
+        )
+    )
+
     frames = transforms["frames"]
     max_debug_cameras = (
         args.debug_max_train_cameras if mode == "train" else args.debug_max_test_cameras
@@ -478,9 +515,13 @@ def readCamerasFromTransformsCity(
 
     for idx, frame in enumerate(frames):
         cam_path, cam_name, image_cache_key = _resolve_city_frame_image(
-            path, transformsfile, frame, mode
+            path,
+            transformsfile,
+            frame,
+            mode,
+            check_exists=not decoded_cache_ready,
         )
-        if not os.path.exists(cam_path):
+        if not decoded_cache_ready and not os.path.exists(cam_path):
             print(f"File {cam_path} not found, skipping...")
             continue
         # NeRF 'transform_matrix' is a camera-to-world transform
@@ -503,50 +544,49 @@ def readCamerasFromTransformsCity(
         # c2w = np.array(frame["transform_matrix"])
 
         # # ===============================================================
-        # # [FIX] 重构坐标系 (Coordinate System Re-alignment)
-        # # ===============================================================
-        # # 根据 Debug 观测: 
-        # # 1. 原始数据的 X 轴 (Col 0) 是 Forward (指向物体)
-        # # 2. 原始数据的 Z 轴 (Col 2) 是 Up (指向天空)
+        # # [FIX] Re-align the coordinate system.
+        # # Based on debug observations:
+        # # 1. The original X axis (column 0) is Forward (toward the object).
+        # # 2. The original Z axis (column 2) is Up (toward the sky).
         # #
-        # # 目标 Colmap 格式: X=Right, Y=Down, Z=Forward
+        # # Target COLMAP format: X=Right, Y=Down, Z=Forward.
         # # ---------------------------------------------------------------
-        
-        # # 1. 提取原始轴
-        # raw_x_axis = c2w[:3, 0] # 目前的 Forward
-        # raw_y_axis = c2w[:3, 1] 
-        # raw_z_axis = c2w[:3, 2] # 目前的 Up
 
-        # # 2. 构建新轴
-        # # Step A: 确定 Forward (Z)
-        # # 既然 X 轴对着物体，那它就是我们的新 Z 轴
-        # new_z_axis = raw_x_axis 
-        # new_z_axis = new_z_axis / np.linalg.norm(new_z_axis) # 归一化
+        # # 1. Extract the original axes.
+        # raw_x_axis = c2w[:3, 0] # Current Forward axis.
+        # raw_y_axis = c2w[:3, 1]
+        # raw_z_axis = c2w[:3, 2] # Current Up axis.
 
-        # # Step B: 确定 Down (Y)
-        # # 既然原始 Z 轴朝上 (Up)，那我们的新 Y 轴 (Down) 应该是它的反方向
+        # # 2. Build the new axes.
+        # # Step A: Define Forward (Z).
+        # # Because the original X axis points toward the object, it becomes the new Z axis.
+        # new_z_axis = raw_x_axis
+        # new_z_axis = new_z_axis / np.linalg.norm(new_z_axis) # Normalize.
+
+        # # Step B: Define Down (Y).
+        # # Because the original Z axis points Up, the new Y axis (Down) is its opposite.
         # new_y_axis = -raw_z_axis
         # new_y_axis = new_y_axis / np.linalg.norm(new_y_axis)
 
-        # # Step C: 确定 Right (X)
-        # # 利用右手定则: Right = Down x Forward (或者 Forward x Up)
-        # # Cross(New_Y, New_Z)
+        # # Step C: Define Right (X).
+        # # Use the right-hand rule: Right = Down x Forward (or Forward x Up).
+        # # Cross(New_Y, New_Z).
         # new_x_axis = np.cross(new_y_axis, new_z_axis)
         # new_x_axis = new_x_axis / np.linalg.norm(new_x_axis)
 
-        # # 3. 组装回 c2w
+        # # 3. Assemble c2w again.
         # c2w[:3, 0] = new_x_axis
         # c2w[:3, 1] = new_y_axis
         # c2w[:3, 2] = new_z_axis
         # # ===============================================================
 
-        # # get the world-to-camera transform and set R, T
+        # # Get the world-to-camera transform and set R, T.
         # w2c = np.linalg.inv(c2w)
 
-        # # [CRITICAL] 这里的转置必须保留！
-        # # 此时 w2c 是标准的 Row-Major。
-        # # 我们需要转置 R 部分，以便它在内存中变成 Column-Major 格式
-        # # 这样在后续 viewmat.transpose(0, 1) 时（或者不转置时）才能对上 gsplat
+        # # [CRITICAL] This transpose must be preserved.
+        # # At this point w2c is standard row-major data.
+        # # Transpose the R component so it is laid out in column-major form.
+        # # This keeps it consistent with gsplat when viewmat.transpose(0, 1) is applied later.
         # R = np.transpose(w2c[:3, :3]) 
         # T = w2c[:3, 3]
 
@@ -566,16 +606,22 @@ def readCamerasFromTransformsCity(
 
         image_path = cam_path
         image_name = cam_name
-        image = Image.open(image_path)
+        image = None
+        if has_metadata_image_size:
+            image_width = metadata_width
+            image_height = metadata_height
+        else:
+            image = Image.open(image_path)
+            image_width, image_height = image.size
 
         if fovx is not None:
-            fovy = focal2fov(fov2focal(fovx, image.size[0]), image.size[1])
+            fovy = focal2fov(fov2focal(fovx, image_width), image_height)
             FovY = fovy
             FovX = fovx
         else:
             # given focal in pixel unit
-            FovY = focal2fov(frame["fl_y"], image.size[1])
-            FovX = focal2fov(frame["fl_x"], image.size[0])
+            FovY = focal2fov(frame["fl_y"], image_height)
+            FovX = focal2fov(frame["fl_x"], image_width)
 
         cam_infos.append(
             CameraInfo(
@@ -587,16 +633,16 @@ def readCamerasFromTransformsCity(
                 image=None,
                 image_path=image_path,
                 image_name=image_name,
-                width=image.size[0],
-                height=image.size[1],
+                width=image_width,
+                height=image_height,
                 cam_center=Ts[idx],
                 image_cache_key=image_cache_key,
             )
         )
 
         # release memory
-        image.close()
-        image = None
+        if image is not None:
+            image.close()
 
         if is_debug and idx > 128:
             break
@@ -757,16 +803,12 @@ def readCityInfo(
     pure_ssd_metadata_manifest = pure_ssd_prebuilt_manifest or pure_ssd_resume_manifest
     resume_source_ply = (pure_ssd_metadata_manifest or {}).get("source_ply", "")
 
-    if args.dense_ply_file == "" and not resume_source_ply:
-        ply_candidates = glob.glob(os.path.join(path, "*.ply"))
-        if len(ply_candidates) == 0:
-            raise FileNotFoundError(
-                f"No ply file found in {path}. "
-                "Pass --dense_ply_file to specify the point cloud explicitly."
-            )
-        ply_path = ply_candidates[0]
-    else:
-        ply_path = args.dense_ply_file or resume_source_ply
+    ply_path = _resolve_city_ply_path(
+        path,
+        args.dense_ply_file,
+        resume_source_ply,
+        allow_missing=pure_ssd_prebuilt_manifest is not None,
+    )
 
     if pure_ssd_prebuilt_manifest is not None:
         utils.print_rank_0(

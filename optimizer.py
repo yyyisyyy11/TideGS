@@ -1,5 +1,4 @@
 import torch
-from clm_kernels import selective_adam_update
 
 
 class SelectiveAdam(torch.optim.Adam):
@@ -45,6 +44,8 @@ class SelectiveAdam(torch.optim.Adam):
 
     @torch.no_grad()
     def step(self, visibility):
+        from clm_kernels import selective_adam_update
+
         N = visibility.numel()
         for group in self.param_groups:
             lr = group["lr"]

@@ -8,15 +8,17 @@ an explicit debug/fallback path.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
+from utils.tide_trace import tide_range
 
 
 PARAM_DIM = 59
@@ -88,6 +90,10 @@ def load_pure_ssd_checkpoint_manifest(path: str | Path) -> Dict[str, Any]:
     with open(manifest_path, "r", encoding="utf-8") as f:
         manifest = json.load(f)
 
+    from strategies.tide_engine.checkpoint_validation import _validate_state_codebook_id
+    from strategies.tide_engine.checkpoint_validation import validate_checkpoint_optimizer_algorithm
+    validate_checkpoint_optimizer_algorithm(manifest)
+    _validate_state_codebook_id(manifest)
     manifest["checkpoint_dir"] = str(checkpoint_dir.resolve())
     checkpoint_type = str(manifest.get("checkpoint_type", "pure_ssd_snapshot"))
     manifest["checkpoint_type"] = checkpoint_type
@@ -119,10 +125,32 @@ def load_pure_ssd_checkpoint_manifest(path: str | Path) -> Dict[str, Any]:
         manifest.get("training_state", "training_state.pth"),
         checkpoint_dir,
     )
+    if manifest.get("optimizer_state_manifest"):
+        manifest["optimizer_state_manifest"] = _resolve_path(
+            manifest["optimizer_state_manifest"],
+            checkpoint_dir,
+        )
+    if manifest.get("optimizer_state_mode") == "resident_blocks":
+        state_path = Path(str(manifest.get("optimizer_state_manifest", ""))).resolve()
+        if not state_path.is_relative_to(checkpoint_dir.resolve()):
+            raise ValueError("Resident optimizer snapshot escapes the checkpoint directory")
+        expected_hash = manifest.get("optimizer_state_manifest_sha256", "")
+        if not state_path.is_file() or hashlib.sha256(state_path.read_bytes()).hexdigest() != expected_hash:
+            raise ValueError("Resident optimizer snapshot manifest SHA-256 mismatch")
 
     for key in ("total_points", "num_blocks", "block_size", "param_dim", "next_iteration"):
         if key not in manifest:
             raise KeyError(f"Pure SSD checkpoint manifest missing required key: {key}")
+    if manifest.get("optimizer_state_mode") == "resident_blocks":
+        snapshot = json.loads(state_path.read_text(encoding="utf-8"))
+        num_blocks = int(manifest["num_blocks"])
+        if any(type(block) is not int or not 0 <= block < num_blocks
+               for block in snapshot.get("resident_block_ids", [])):
+            raise ValueError("Resident optimizer snapshot has an out-of-range block")
+        for block, metadata in snapshot.get("blocks", {}).items():
+            expected_rows = _rows_for_block(int(block), int(manifest["total_points"]), int(manifest["block_size"]))
+            if expected_rows <= 0 or int(metadata.get("row_count", -1)) != expected_rows:
+                raise ValueError("Resident optimizer snapshot row_count differs from Gaussian topology")
 
     return manifest
 
@@ -142,13 +170,15 @@ def _wait_for_pending_writeback(cache, log_file=None) -> None:
 
     flush_queue = getattr(cache, "flush_queue", None)
     if flush_queue is not None:
-        flush_queue.join()
+        with tide_range("tide.wait.ssd_writeback"):
+            flush_queue.join()
 
     if hasattr(cache, "flush_all_dirty"):
         cache.flush_all_dirty()
 
     if flush_queue is not None:
-        flush_queue.join()
+        with tide_range("tide.wait.ssd_writeback"):
+            flush_queue.join()
 
     # ``flush_all_dirty`` is synchronous, but background eviction may briefly
     # leave entries in flushing_buffer.  Wait a short bounded interval so the
@@ -178,11 +208,137 @@ def _flush_gpu_resident_dirty(storage_adapter) -> None:
         flush_resident()
 
 
+def _export_optimizer_state(gaussians, checkpoint_dir: Path, log_file=None):
+    optimizer = getattr(gaussians, "_paper_gpu_resident_optimizer", None)
+    if getattr(optimizer, "_state_extent_enabled", False):
+        _log(
+            "[PURE SSD CHECKPOINT] Optimizer state is stored as paired patch "
+            "extents; skipping the legacy state export",
+            log_file,
+        )
+        quantization = str(getattr(optimizer, "_state_quantization", "off"))
+        if quantization not in {"off", "int8"}:
+            raise ValueError("New state checkpoints support only off or fixed int8")
+        quantized = quantization != "off"
+        fixed_id = ""
+        if quantized:
+            from storage.state_fixed_codebook import FIXED_CODEBOOK_ID
+            profile = getattr(optimizer, "_state_fixed_profile", None)
+            if profile is None or profile.codebook_id != FIXED_CODEBOOK_ID:
+                raise ValueError("fixed state checkpoint requires the immutable fixed codebook identity")
+            from storage.state_fixed_quantization import SUPPORTED_QTILE_SIZES
+            if int(getattr(optimizer, "_state_quant_tile_size", 512)) not in SUPPORTED_QTILE_SIZES:
+                raise ValueError("Fixed INT8 checkpoint requires tile size 512 or 2048")
+            fixed_id = FIXED_CODEBOOK_ID
+        return {
+            "optimizer_state_mode": "resident_ssd_cache",
+            "optimizer_state_saved": True,
+            "adam_moments_saved": True,
+            "optimizer_state_format_version": 4 if quantized else 3,
+            "state_storage": "in_patch",
+            "state_quantization": quantization,
+            "state_codec": "fixed_int8_v1" if quantized else "fp32_v1",
+            "state_codebook_id": fixed_id,
+            "state_quant_tile_size": int(
+                getattr(optimizer, "_state_quant_tile_size", 512)
+            ),
+        }
+    export = getattr(optimizer, "export_persistent_state", None)
+    if not callable(export):
+        return None
+    if getattr(gaussians, "_tide_global_optimizer_step", None) is not None:
+        optimizer._global_optimizer_step = int(gaussians._tide_global_optimizer_step)
+    manifest = export(str(checkpoint_dir))
+    if manifest is not None:
+        _log(
+            f"[PURE SSD CHECKPOINT] Optimizer state complete: "
+            f"blocks={manifest.get('state_block_count', 0)} "
+            f"manifest={manifest.get('manifest', '')}",
+            log_file,
+        )
+    return manifest
+
+
+def _optimizer_state_checkpoint_fields(
+    optimizer_state_manifest: Optional[Dict[str, Any]],
+    checkpoint_dir: Path,
+) -> Dict[str, Any]:
+    if not optimizer_state_manifest:
+        return {
+            "optimizer_state_mode": "cold_start",
+            "optimizer_state_saved": False,
+            "adam_moments_saved": False,
+        }
+    fields = {
+        "optimizer_state_mode": str(
+            optimizer_state_manifest.get("optimizer_state_mode", "resident_ssd_cache")
+        ),
+        "optimizer_state_saved": bool(
+            optimizer_state_manifest.get("optimizer_state_saved", True)
+        ),
+        "adam_moments_saved": bool(
+            optimizer_state_manifest.get("adam_moments_saved", True)
+        ),
+        "optimizer_state_format_version": int(
+            optimizer_state_manifest.get("optimizer_state_format_version", 2)
+        ),
+    }
+    for key in (
+        "state_storage",
+        "state_quantization",
+        "state_codec",
+        "state_codebook_id",
+        "snapshot_scope",
+        "optimizer_state_manifest_sha256",
+    ):
+        if key in optimizer_state_manifest and optimizer_state_manifest.get(key) is not None:
+            fields[key] = str(optimizer_state_manifest[key])
+    for key in ("optimizer_state_bytes", "optimizer_state_raw_bytes"):
+        if key in optimizer_state_manifest:
+            fields[key] = int(optimizer_state_manifest[key])
+    if optimizer_state_manifest.get("state_quant_tile_size") is not None:
+        fields["state_quant_tile_size"] = int(
+            optimizer_state_manifest["state_quant_tile_size"]
+        )
+    manifest_path = optimizer_state_manifest.get(
+        "optimizer_state_manifest",
+        optimizer_state_manifest.get("manifest"),
+    )
+    if manifest_path:
+        path = Path(str(manifest_path))
+        try:
+            path = path.resolve().relative_to(checkpoint_dir.resolve())
+        except ValueError:
+            pass
+        fields["optimizer_state_manifest"] = str(path)
+    return fields
+
+
 def _manifest_base(storage_adapter, gaussians) -> Dict[str, Any]:
     manifest = dict(getattr(storage_adapter, "streaming_init_manifest", None) or {})
     manifest.setdefault("source_ply", getattr(gaussians, "_streaming_init_ply_path", ""))
     manifest.setdefault("scale_mode", "debug_fast_init_scales")
     return manifest
+
+
+def _optimizer_manifest_args(args) -> Dict[str, Any]:
+    names = (
+        "paper_optimizer_backend",
+        "paper_optimizer_state_mode",
+        "paper_optimizer_state_quantization",
+        "paper_optimizer_state_quant_tile_size",
+        "paper_optimizer_algorithm",
+        "paper_resident_capacity_blocks",
+        "paper_resident_selection_policy",
+        "paper_resident_lambda",
+        "paper_resident_recency_decay",
+        "paper_balanced_seed_fraction",
+        "lambda_dssim",
+        "ssd_schedule_ordering",
+        "bsz",
+        "iterations",
+    )
+    return {name: getattr(args, name, None) for name in names}
 
 
 def write_pure_ssd_snapshot_checkpoint(
@@ -194,6 +350,7 @@ def write_pure_ssd_snapshot_checkpoint(
     next_iteration: int,
     args,
     chunk_blocks: int = 256,
+    optimizer_state_manifest: Optional[Dict[str, Any]] = None,
     log_file=None,
 ) -> Dict[str, Any]:
     """Write a block-wise pure SSD snapshot checkpoint.
@@ -206,6 +363,15 @@ def write_pure_ssd_snapshot_checkpoint(
         raise RuntimeError("Pure SSD checkpoint requires an initialized storage_adapter")
     if getattr(gaussians, "_unified_params", None) is not None:
         raise RuntimeError("Pure SSD checkpoint refuses to serialize a full _unified_params table")
+    snapshot_optimizer = getattr(gaussians, "_paper_gpu_resident_optimizer", None)
+    if (
+        getattr(snapshot_optimizer, "_state_extent_enabled", False)
+        and str(getattr(snapshot_optimizer, "_state_quantization", "off")) != "off"
+    ):
+        raise RuntimeError(
+            "Pure SSD snapshot checkpoints cannot represent quantized paired "
+            "optimizer-state extents; use the incremental checkpoint mode"
+        )
 
     chunk_blocks = int(chunk_blocks)
     if chunk_blocks <= 0:
@@ -233,6 +399,10 @@ def write_pure_ssd_snapshot_checkpoint(
     )
     _flush_gpu_resident_dirty(storage_adapter)
     _wait_for_pending_writeback(getattr(storage_adapter, "cache", None), log_file=log_file)
+    if optimizer_state_manifest is None:
+        optimizer_state_manifest = _export_optimizer_state(
+            gaussians, checkpoint_dir, log_file=log_file
+        )
 
     _log(
         f"[PURE SSD CHECKPOINT] Writing SSD snapshot: blocks={num_blocks:,} "
@@ -283,6 +453,10 @@ def write_pure_ssd_snapshot_checkpoint(
     base_manifest = _manifest_base(storage_adapter, gaussians)
     scene_min = getattr(storage_adapter, "scene_min", base_manifest.get("scene_min", [0.0, 0.0, 0.0]))
     scene_max = getattr(storage_adapter, "scene_max", base_manifest.get("scene_max", [0.0, 0.0, 0.0]))
+    optimizer_state_fields = _optimizer_state_checkpoint_fields(
+        optimizer_state_manifest,
+        checkpoint_dir,
+    )
     manifest = {
         **base_manifest,
         "checkpoint_version": 1,
@@ -291,7 +465,7 @@ def write_pure_ssd_snapshot_checkpoint(
         "checkpoint_iter": int(iteration),
         "next_iteration": int(next_iteration),
         "active_sh_degree": int(getattr(gaussians, "active_sh_degree", 0)),
-        "optimizer_state_mode": "cold_start",
+        **optimizer_state_fields,
         "total_points": total_points,
         "num_blocks": num_blocks,
         "block_size": block_size,
@@ -303,11 +477,9 @@ def write_pure_ssd_snapshot_checkpoint(
         "scene_min": np.asarray(scene_min, dtype=np.float32).tolist(),
         "scene_max": np.asarray(scene_max, dtype=np.float32).tolist(),
         "args": {
+            **_optimizer_manifest_args(args),
             "ssd_execution_mode": getattr(args, "ssd_execution_mode", None),
-            "paper_optimizer_backend": getattr(args, "paper_optimizer_backend", None),
-            "paper_optimizer_state_mode": getattr(args, "paper_optimizer_state_mode", None),
             "paper_block_reader_backend": getattr(args, "paper_block_reader_backend", None),
-            "paper_resident_capacity_blocks": getattr(args, "paper_resident_capacity_blocks", None),
         },
     }
 
@@ -315,8 +487,8 @@ def write_pure_ssd_snapshot_checkpoint(
         {
             "next_iteration": int(next_iteration),
             "active_sh_degree": int(getattr(gaussians, "active_sh_degree", 0)),
-            "optimizer_state_mode": "cold_start",
-            "adam_moments_saved": False,
+            **optimizer_state_fields,
+            "optimizer_algorithm": getattr(args, "paper_optimizer_algorithm", "adam"),
         },
         training_state_file,
     )
@@ -338,6 +510,7 @@ def write_pure_ssd_incremental_checkpoint(
     iteration: int,
     next_iteration: int,
     args,
+    optimizer_state_manifest: Optional[Dict[str, Any]] = None,
     log_file=None,
 ) -> Dict[str, Any]:
     """Write an incremental pure SSD checkpoint.
@@ -376,7 +549,12 @@ def write_pure_ssd_incremental_checkpoint(
     )
     _flush_gpu_resident_dirty(storage_adapter)
     _wait_for_pending_writeback(getattr(storage_adapter, "cache", None), log_file=log_file)
-    compacted_before_checkpoint = storage.maybe_compact(min_patches=2, force=True)
+    if optimizer_state_manifest is None:
+        optimizer_state_manifest = _export_optimizer_state(
+            gaussians, checkpoint_dir, log_file=log_file
+        )
+    checkpoint_compaction_rounds = 0
+    compacted_before_checkpoint = False
 
     patch_file_mode = str(
         getattr(args, "pure_ssd_checkpoint_patch_mode", "hardlink")
@@ -388,6 +566,7 @@ def write_pure_ssd_incremental_checkpoint(
         patch_file_mode=patch_file_mode,
     )
 
+    patch_file_mode = index_manifest["patch_file_mode"]
     base_file = Path(index_manifest["files"]["0"]["path"])
     expected_size = total_points * param_dim * np.dtype(np.float32).itemsize
     actual_size = base_file.stat().st_size
@@ -411,6 +590,10 @@ def write_pure_ssd_incremental_checkpoint(
     base_manifest = _manifest_base(storage_adapter, gaussians)
     scene_min = getattr(storage_adapter, "scene_min", base_manifest.get("scene_min", [0.0, 0.0, 0.0]))
     scene_max = getattr(storage_adapter, "scene_max", base_manifest.get("scene_max", [0.0, 0.0, 0.0]))
+    optimizer_state_fields = _optimizer_state_checkpoint_fields(
+        optimizer_state_manifest,
+        checkpoint_dir,
+    )
     manifest = {
         **base_manifest,
         "checkpoint_version": 1,
@@ -419,7 +602,7 @@ def write_pure_ssd_incremental_checkpoint(
         "checkpoint_iter": int(iteration),
         "next_iteration": int(next_iteration),
         "active_sh_degree": int(getattr(gaussians, "active_sh_degree", 0)),
-        "optimizer_state_mode": "cold_start",
+        **optimizer_state_fields,
         "total_points": total_points,
         "num_blocks": num_blocks,
         "block_size": block_size,
@@ -436,22 +619,48 @@ def write_pure_ssd_incremental_checkpoint(
         "patch_bytes_copied": copied_patch_bytes,
         "patch_files_linked": linked_patch_files,
         "patch_bytes_linked": linked_patch_bytes,
+        "state_bytes": int(index_manifest.get("state_bytes", 0)),
+        "state_raw_bytes": int(index_manifest.get("state_raw_bytes", 0)),
         "compacted_before_checkpoint": bool(compacted_before_checkpoint),
+        "checkpoint_compaction_rounds": int(checkpoint_compaction_rounds),
         "training_state": str(training_state_file.resolve()),
         "scene_min": np.asarray(scene_min, dtype=np.float32).tolist(),
         "scene_max": np.asarray(scene_max, dtype=np.float32).tolist(),
         "args": {
+            **_optimizer_manifest_args(args),
             "ssd_execution_mode": getattr(args, "ssd_execution_mode", None),
-            "paper_optimizer_backend": getattr(args, "paper_optimizer_backend", None),
-            "paper_optimizer_state_mode": getattr(args, "paper_optimizer_state_mode", None),
             "paper_block_reader_backend": getattr(args, "paper_block_reader_backend", None),
-            "paper_resident_capacity_blocks": getattr(args, "paper_resident_capacity_blocks", None),
             "pure_ssd_checkpoint_mode": getattr(args, "pure_ssd_checkpoint_mode", None),
             "pure_ssd_checkpoint_patch_mode": patch_file_mode,
             "pure_ssd_checkpoint_keep_last": getattr(args, "pure_ssd_checkpoint_keep_last", None),
+            "tide_storage_mode": getattr(args, "tide_storage_mode", "inplace"),
             "tide_storage_max_patch_files": getattr(args, "tide_storage_max_patch_files", None),
             "tide_storage_max_patch_gb": getattr(args, "tide_storage_max_patch_gb", None),
-            "tide_storage_min_free_gb": getattr(args, "tide_storage_min_free_gb", None),
+            "tide_storage_compaction_batch_files": getattr(
+                args,
+                "tide_storage_compaction_batch_files",
+                None,
+            ),
+            "tide_storage_idle_compaction_seconds": getattr(
+                args,
+                "tide_storage_idle_compaction_seconds",
+                None,
+            ),
+            "tide_storage_compaction_interval_iterations": getattr(
+                args,
+                "tide_storage_compaction_interval_iterations",
+                None,
+            ),
+            "tide_storage_compaction_target_patch_files": getattr(
+                args,
+                "tide_storage_compaction_target_patch_files",
+                None,
+            ),
+            "tide_storage_compaction_rank_concurrency": getattr(
+                args,
+                "tide_storage_compaction_rank_concurrency",
+                None,
+            ),
         },
     }
 
@@ -459,8 +668,8 @@ def write_pure_ssd_incremental_checkpoint(
         {
             "next_iteration": int(next_iteration),
             "active_sh_degree": int(getattr(gaussians, "active_sh_degree", 0)),
-            "optimizer_state_mode": "cold_start",
-            "adam_moments_saved": False,
+            **optimizer_state_fields,
+            "optimizer_algorithm": getattr(args, "paper_optimizer_algorithm", "adam"),
             "storage_index": str(storage_index_file.resolve()),
         },
         training_state_file,

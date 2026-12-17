@@ -1,5 +1,0 @@
-build/
-clm_kernels.egg-info/
-dist/
-clm_kernels/__pycache__/
-*so

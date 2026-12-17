@@ -30,6 +30,9 @@ from enum import Enum
 from typing import Callable, Dict, List, Optional, Protocol, Sequence, runtime_checkable
 
 import torch
+from utils import scaling_diag as diag
+
+from utils.tide_trace import tide_range
 
 
 class BlockLayout(Enum):
@@ -87,6 +90,23 @@ def _pack_block_batch(
     return BlockBatch(out, ordered_ids, block_slices, layout)
 
 
+def _copy_trusted_batch(block_ids, expected_rows, total_rows, out, get_block):
+    """Internal path: the caller owns ordering, sizes and the leased output."""
+    if (len(block_ids) != len(expected_rows) or sum(expected_rows) != total_rows
+            or total_rows < 0 or any(rows < 0 for rows in expected_rows)
+            or out.device.type != 'cpu' or out.dtype != torch.float32
+            or out.dim() != 2 or out.shape[1] != 59 or out.shape[0] < total_rows):
+        raise ValueError("Invalid trusted batch output or row plan")
+    offset = 0
+    for block_id, rows in zip(block_ids, expected_rows):
+        block = get_block(block_id)
+        if (block.device.type != 'cpu' or block.dtype != out.dtype
+                or tuple(block.shape) != (rows, 59)):
+            raise ValueError(f"Invalid trusted block {block_id}: expected rows={rows}")
+        out[offset:offset + rows].copy_(block)
+        offset += rows
+
+
 @runtime_checkable
 class BlockReader(Protocol):
     """Protocol for block-level parameter readers.
@@ -112,7 +132,12 @@ class BlockReader(Protocol):
     ) -> BlockBatch:
         ...
 
-    def hint_future(self, block_ids: List[int]) -> int:
+    def hint_future(
+        self,
+        block_ids: List[int],
+        *,
+        target_iteration: Optional[int] = None,
+    ) -> int:
         ...
 
     def contains_block(self, block_id: int) -> bool:
@@ -167,7 +192,24 @@ class UnifiedParamsBlockReader:
     ) -> BlockBatch:
         return _pack_block_batch(self.read_blocks(block_ids), block_ids, self.layout, out)
 
-    def hint_future(self, block_ids: List[int]) -> int:
+    def read_batch_trusted(
+        self, block_ids: List[int], *, out: torch.Tensor,
+        expected_rows: List[int], total_rows: int,
+    ) -> BlockLayout:
+        def get_block(block_id):
+            if not self.contains_block(block_id):
+                raise KeyError(block_id)
+            start = block_id * self.block_size
+            return self._unified_params.data[start:min(start + self.block_size, self.total_gaussians)]
+        _copy_trusted_batch(block_ids, expected_rows, total_rows, out, get_block)
+        return self.layout
+
+    def hint_future(
+        self,
+        block_ids: List[int],
+        *,
+        target_iteration: Optional[int] = None,
+    ) -> int:
         # In-memory slicing has no prefetch semantics.
         return 0
 
@@ -218,9 +260,39 @@ class TieredCacheBlockReader:
         out: Optional[torch.Tensor] = None,
     ) -> BlockBatch:
         valid_ids = [int(b) for b in block_ids if 0 <= int(b) < self.num_blocks]
-        return _pack_block_batch(self.read_blocks(valid_ids), valid_ids, self.layout, out)
+        with tide_range("tide.cpu.resident.cache_fetch"):
+            blocks = self.read_blocks(valid_ids)
+        with tide_range("tide.cpu.resident.pack"):
+            return _pack_block_batch(blocks, valid_ids, self.layout, out)
 
-    def hint_future(self, block_ids: List[int]) -> int:
+    def read_batch_trusted(
+        self, block_ids: List[int], *, out: torch.Tensor,
+        expected_rows: List[int], total_rows: int,
+    ) -> BlockLayout:
+        needed = [int(block_id) for block_id in block_ids]
+        if any(not self.contains_block(block_id) for block_id in needed):
+            raise KeyError("Invalid trusted block ID")
+        if self._before_read is not None:
+            t = diag.start()
+            self._before_read(needed)
+            diag.end("param.previous_commit", t, items=len(needed))
+        t = diag.start()
+        blocks = self._cache.prefetch(needed)
+        diag.end("param.cache_fetch", t, items=len(needed))
+        if diag.active is not None and needed:
+            diag.active.sample_pages("ram_cache", blocks[needed[0]])
+        get_block = blocks.__getitem__
+        t = diag.start()
+        _copy_trusted_batch(block_ids, expected_rows, total_rows, out, get_block)
+        diag.end("param.cpu_copy", t, items=len(needed), size=total_rows * 236, span=True)
+        return self.layout
+
+    def hint_future(
+        self,
+        block_ids: List[int],
+        *,
+        target_iteration: Optional[int] = None,
+    ) -> int:
         valid_ids = [int(b) for b in block_ids if 0 <= int(b) < self.num_blocks]
         if self._filter_hint is not None:
             valid_ids = self._filter_hint(valid_ids)
@@ -228,7 +300,11 @@ class TieredCacheBlockReader:
             return 0
         prefetcher = getattr(self._cache, 'prefetch_future', None)
         if callable(prefetcher):
-            return int(prefetcher(valid_ids) or 0)
+            if target_iteration is None:
+                return int(prefetcher(valid_ids) or 0)
+            return int(
+                prefetcher(valid_ids, target_iteration=int(target_iteration)) or 0
+            )
         return 0
 
     def contains_block(self, block_id: int) -> bool:

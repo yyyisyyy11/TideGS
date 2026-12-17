@@ -1,1 +1,0 @@
-.. automodule:: fast_tsp

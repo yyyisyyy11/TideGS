@@ -5,12 +5,10 @@ from torch import nn
 import os
 from utils.system_utils import mkdir_p
 from utils.sh_utils import RGB2SH
-from simple_knn._C import distCUDA2
 from plyfile import PlyData, PlyElement
 from utils.graphics_utils import BasicPointCloud
 import utils.general_utils as utils
 from optimizer import ResidentAdamContext
-import numba.cuda
 
 from strategies.base_gaussian_model import BaseGaussianModel
 from strategies.tide_engine.gpu_working_set import GPUWorkingSet
@@ -28,6 +26,9 @@ class TideGaussianModel(BaseGaussianModel):
         spatial_lr_scale: float,
         subsample_ratio: float = 1.0,
     ):
+        from simple_knn._C import distCUDA2
+        import numba.cuda
+
         log_file = utils.get_log_file()
         self.spatial_lr_scale = spatial_lr_scale
 
@@ -40,7 +41,7 @@ class TideGaussianModel(BaseGaussianModel):
             self.parameters_buffer = torch.from_numpy(parameters_buffer_array)
             
             if not self.only_for_rendering:
-                parameters_grad_buffer_array = numba.cuda.pinned_array( # TODO: 这里一样，在cpu pinned memory上allocate了sh的grad空间，有必要吗？
+                parameters_grad_buffer_array = numba.cuda.pinned_array( # TODO: This also allocates SH gradient space in pinned CPU memory; verify whether it is necessary.
                     (self.args.prealloc_capacity, 48), dtype=np.float32
                 )
                 self.parameters_grad_buffer = torch.from_numpy(parameters_grad_buffer_array)
@@ -123,7 +124,7 @@ class TideGaussianModel(BaseGaussianModel):
                 )
                 points_gpu = fused_point_cloud.cuda()
                 dist2_gpu = torch.clamp_min(distCUDA2(points_gpu), 0.0000001)
-                scales = torch.log(torch.sqrt(dist2_gpu))[..., None].repeat(1, 3).cpu()  # 立即移回CPU
+                scales = torch.log(torch.sqrt(dist2_gpu))[..., None].repeat(1, 3).cpu()  # Move back to CPU immediately.
                 del points_gpu, dist2_gpu
                 torch.cuda.empty_cache()
                 _log_init_progress("[INIT SCALES] Full distCUDA2 scale initialization complete")
@@ -618,7 +619,7 @@ class TideGaussianModel(BaseGaussianModel):
             ]
 
     def training_setup(self, training_args):
-        self.percent_dense = training_args.percent_dense # for densification，该分裂还是克隆的阈值
+        self.percent_dense = training_args.percent_dense # Threshold for densification splits or clones.
         if getattr(training_args, "disable_auto_densification", False):
             self.xyz_gradient_accum = torch.empty((0, 1), device=self.device)
             self.denom = torch.empty((0, 1), device=self.device)
@@ -835,12 +836,18 @@ class TideGaussianModel(BaseGaussianModel):
             log_file.write("✅ [LEGACY SPLIT-FEATURE] 4 params on CUDA, 1 param on CPU (pinned)\n")
         log_file.write(f"{'='*60}\n\n")
         
+        optimizer_algorithm = str(
+            getattr(args, "paper_optimizer_algorithm", "adam")
+        ).lower()
+        if optimizer_algorithm != "adam":
+            raise ValueError(f"Unsupported optimizer algorithm: {optimizer_algorithm!r}; expected adam")
+        self._paper_optimizer_algorithm = optimizer_algorithm
         self.optimizer = ResidentAdamContext(
             l,
             column_sizes,
             column_lrs,
             lr=0.0,
-            bias_correction=True,  # This True is required.
+            bias_correction=True,
             betas=(0.9, 0.999),
             eps=1e-15,
             weight_decay=0,
@@ -853,16 +860,19 @@ class TideGaussianModel(BaseGaussianModel):
 
         # Scale learning rates according to bsz.
         bsz = args.bsz
+        lr_scale = 1.0
         for param_group in self.optimizer.param_groups:
             if training_args.lr_scale_mode == "linear":
                 lr_scale = bsz
                 param_group["lr"] *= lr_scale
             elif training_args.lr_scale_mode == "sqrt":
                 lr_scale = np.sqrt(bsz)
-                param_group["lr"] *= lr_scale # TODO: 这里的param_group["lr"] 用到了吗？ 不是用的是 columns_lr 吗？
-                if "eps" in param_group:  # Adam
+                param_group["lr"] *= lr_scale
+                if "eps" in param_group:
                     param_group["eps"] /= lr_scale
-                    param_group["betas"] = [beta**bsz for beta in param_group["betas"]]
+                    param_group["betas"] = [
+                        beta**bsz for beta in param_group["betas"]
+                    ]
                     log_file.write(
                         param_group["name"]
                         + " betas: "
@@ -872,13 +882,16 @@ class TideGaussianModel(BaseGaussianModel):
             elif training_args.lr_scale_mode == "accumu":
                 lr_scale = 1
             else:
-                assert (
-                    False
-                ), f"lr_scale_mode {training_args.lr_scale_mode} not supported."
+                raise AssertionError(
+                    f"lr_scale_mode {training_args.lr_scale_mode} not supported."
+                )
 
         # Scale the per-column learning rates consumed by GPUResidentAdam.
         # Scale column-wise learning rates when the optimizer exposes them.
-        if hasattr(self.optimizer, 'columns_lr') and self.optimizer.columns_lr is not None:
+        if (
+            hasattr(self.optimizer, 'columns_lr')
+            and self.optimizer.columns_lr is not None
+        ):
             if training_args.lr_scale_mode == "linear":
                 lr_scale_cols = bsz
                 self.optimizer.columns_lr *= lr_scale_cols
@@ -909,6 +922,7 @@ class TideGaussianModel(BaseGaussianModel):
         and the unified layout stores per-column LRs in self.optimizer.columns_lr,
         so columns_lr[0] (the xyz column) is updated as well.
         """
+
         lr = self.xyz_scheduler_args(iteration)
         
         for param_group in self.optimizer.param_groups:
@@ -967,6 +981,8 @@ class TideGaussianModel(BaseGaussianModel):
 
     def load_tensors(self, parent_path):
         """Compatibility in-memory tensor load path; pure SSD release resumes from SSD checkpoints."""
+        import numba.cuda
+
         _xyz = torch.load(os.path.join(parent_path, "xyz.pt"), map_location="cpu")
         _opacity = torch.load(
             os.path.join(parent_path, "opacity.pt"), map_location="cpu"
@@ -1215,6 +1231,8 @@ class TideGaussianModel(BaseGaussianModel):
         return xyz, features_dc, features_extra, opacities, scales, rots
 
     def one_file_load_ply(self, folder):
+        import numba.cuda
+
         path = os.path.join(folder, "point_cloud.ply")
         xyz, features_dc, features_extra, opacities, scales, rots = self.load_raw_ply(
             path
