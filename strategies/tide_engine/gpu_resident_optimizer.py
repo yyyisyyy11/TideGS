@@ -1,6 +1,6 @@
 from .phase_clock import phase, timed_phase
 import math
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import queue as queue_module
 import threading
 import time
@@ -284,6 +284,9 @@ class GPUResidentAdam:
         self._cpu_state_cache_bytes = 0
         self._state_versions: Dict[int, int] = {}
         self._cpu_blocks_unavailable = set()
+        # Only foreground mutations and lifecycle operations use this gate.
+        # Neither cache publishers nor encode/prefetch workers acquire it.
+        self._admission_lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._state_generation_lock = threading.Lock()
         self._state_generations = {}
@@ -450,6 +453,7 @@ class GPUResidentAdam:
             factory.existing = lambda: self._state_batch_decoder
             self._state_prefetch_manager = StatePrefetchManager(
                 fetch=self._state_extent_cache.state_prefetch,
+                hold_reads=getattr(self._state_extent_cache, "hold_state_reads", None),
                 wait_encode=self.wait_for_state_encode,
                 stamp=self._state_prefetch_stamp, decoder=factory,
                 batch_size=MAX_SNAPSHOT_BLOCKS,
@@ -1638,12 +1642,13 @@ class GPUResidentAdam:
                 owner_id=id(self), storage_version=self._storage_version)
         return self._resident_state_descriptors[key]
 
-    def _ensure_storage(self, required_slots: int) -> None:
+    def _ensure_storage(self, required_slots: int, *, state_guard=None) -> None:
         self._finish_deferred_state_restores()
         if required_slots <= self._allocated_slots:
             return
         target = max(required_slots, self.capacity_blocks, max(1, self._allocated_slots * 2))
-        self.drain_state_prefetch()
+        with self._state_read_window(state_guard) if state_guard is not None else nullcontext():
+            self.drain_state_prefetch()
         old_slots = self._allocated_slots
         old_rows = old_slots * self.block_size
         new_rows = target * self.block_size
@@ -1748,8 +1753,18 @@ class GPUResidentAdam:
                 self._residency_corrupted = True
                 raise
 
+    @contextmanager
+    def _state_read_window(self, state_guard):
+        # The foreground admission gate still protects the uncommitted slot
+        # map. Don't count time waiting for I/O as time holding the state lock.
+        state_guard.close()
+        try:
+            yield
+        finally:
+            state_guard.enter_context(diag.lock(self._state_lock, "restore.state"))
+
     def _restore_extent_incoming(self, incoming, slots, target, claimed, stats,
-                                 *, defer_restore_wait=False):
+                                 *, state_guard, defer_restore_wait=False):
         """Validate a complete batch before its first slot write.
 
         GPU compressed tickets own bytes only. Slot metadata and conditional
@@ -1806,42 +1821,48 @@ class GPUResidentAdam:
                     diag.end("restore.busy", busy, target=target, span=True)
 
         try:
-            wait_ms = self.wait_for_state_encode(incoming)
-            excluded_ms += wait_ms
-            stats["encode_wait_ms"] = float(stats.get("encode_wait_ms", 0)) + wait_ms
-            if wait_ms:
-                stats["encode_wait_blocks"] += len(incoming)
-            cache = self._state_extent_cache
-            peek_many = getattr(cache, "peek_block_states", None)
-            peek = getattr(cache, "peek_block_state", None)
-            current_records = (peek_many(incoming) if callable(peek_many) else
-                {block: peek(block) for block in incoming} if callable(peek) else {})
-            tickets, all_missing = {}, []
-            for block in incoming:
-                ticket = claimed.get(block)
-                current = current_records.get(block)
-                if ticket is not None and current is not None and (
-                        current.get("payload", current.get("tensor")) is not
-                        ticket.record.get("payload", ticket.record.get("tensor"))
-                        or int(current.get("step", 0)) != int(ticket.record.get("step", 0))
-                        or int(current.get("version", 0)) != int(ticket.record.get("version", 0))):
-                    manager.release([ticket])
-                    all_claims.remove(ticket)
-                    manager.add(target, state_prefetch_stale=1, state_prefetch_misses=1)
-                    ticket = None
-                if ticket is None:
-                    all_missing.append(block)
-                else:
-                    tickets[block] = ticket
-            started = time.monotonic_ns()
-            with state_range("state_demand_fetch", target):
-                records = cache.state_prefetch(all_missing) if all_missing else {}
-            diag.end("restore.fetch", started, target=target, items=len(all_missing))
-            records.update({b: t.record for b, t in tickets.items()})
-            excluded_ms += (time.monotonic_ns() - started) / 1e6
-            if manager is not None:
-                manager.add(target, state_fetch_ms=(time.monotonic_ns() - started) / 1e6)
-                manager.span(target, "state_fetch", "state-demand-cpu", started)
+            with self._state_read_window(state_guard):
+                wait_ms = self.wait_for_state_encode(incoming)
+                excluded_ms += wait_ms
+                stats["encode_wait_ms"] = float(stats.get("encode_wait_ms", 0)) + wait_ms
+                if wait_ms:
+                    stats["encode_wait_blocks"] += len(incoming)
+                cache = self._state_extent_cache
+                peek_many = getattr(cache, "peek_block_states", None)
+                peek = getattr(cache, "peek_block_state", None)
+                current_records = (peek_many(incoming) if callable(peek_many) else
+                    {block: peek(block) for block in incoming} if callable(peek) else {})
+                disk_versions = getattr(cache, "state_disk_versions", None)
+                versions = disk_versions(list(claimed)) if claimed and callable(disk_versions) else {}
+                tickets, all_missing = {}, []
+                for block in incoming:
+                    ticket = claimed.get(block)
+                    current = current_records.get(block)
+                    if ticket is None:
+                        all_missing.append(block)
+                        continue
+                    changed = current is not None and (
+                            current.get("payload", current.get("tensor")) is not
+                            ticket.record.get("payload", ticket.record.get("tensor"))
+                            or int(current.get("step", 0)) != int(ticket.record.get("step", 0))
+                            or int(current.get("version", 0)) != int(ticket.record.get("version", 0)))
+                    if changed or (current is None and block in versions
+                                   and ticket.record.get("version") != versions[block]):
+                        manager.release([ticket])
+                        all_claims.remove(ticket)
+                        manager.add(target, state_prefetch_stale=1, state_prefetch_misses=1)
+                        all_missing.append(block)
+                    else:
+                        tickets[block] = ticket
+                started = time.monotonic_ns()
+                with state_range("state_demand_fetch", target):
+                    records = cache.state_prefetch(all_missing) if all_missing else {}
+                diag.end("restore.fetch", started, target=target, items=len(all_missing))
+                records.update({b: t.record for b, t in tickets.items()})
+                excluded_ms += (time.monotonic_ns() - started) / 1e6
+                if manager is not None:
+                    manager.add(target, state_fetch_ms=(time.monotonic_ns() - started) / 1e6)
+                    manager.span(target, "state_fetch", "state-demand-cpu", started)
             for batch in state_batches(incoming, records, MAX_SNAPSHOT_BLOCKS, decoder):
                 batch_tickets = {b: tickets[b] for b in batch if b in tickets}
                 plans, values = {}, {}
@@ -2019,12 +2040,14 @@ class GPUResidentAdam:
             # resident set is being committed.  Serialize the state transaction so
             # a callback cannot observe or mutate its temporary copies halfway
             # through admission/eviction.
-            with diag.lock(self._state_lock, "restore.state"):
+            with self._admission_lock, ExitStack() as state_guard:
+                state_guard.enter_context(diag.lock(self._state_lock, "restore.state"))
                 manager = self._state_prefetch_manager
                 self._state_admission_claims = {}
                 try:
                     with manager.demand() if manager is not None else nullcontext():
                         self._set_resident_blocks_impl(block_ids, target_iteration=target_iteration,
+                                                      state_guard=state_guard,
                                                       defer_restore_wait=defer_restore_wait)
                 except BaseException:
                     if manager is not None:
@@ -2040,7 +2063,7 @@ class GPUResidentAdam:
                     self._state_admission_claims = {}
 
     def _set_resident_blocks_impl(self, block_ids: Union[Iterable[int], OwnedResidentBlocks], *, target_iteration=None,
-                                  defer_restore_wait: bool = False) -> None:
+                                  state_guard, defer_restore_wait: bool = False) -> None:
         self._finish_deferred_state_restores()
         if self._residency_corrupted:
             raise RuntimeError(
@@ -2060,7 +2083,7 @@ class GPUResidentAdam:
         incoming = next_resident - previous_resident
 
         if len(next_resident) > self._allocated_slots:
-            self._ensure_storage(len(next_resident))
+            self._ensure_storage(len(next_resident), state_guard=state_guard)
 
         manager = self._state_prefetch_manager
         target = -1 if target_iteration is None else int(target_iteration)
@@ -2219,7 +2242,7 @@ class GPUResidentAdam:
         try:
             if extent_restore:
                 restored = self._restore_extent_incoming(incoming_order, next_block_to_slot,
-                    target, claimed, next_stats, defer_restore_wait=defer_restore_wait)
+                    target, claimed, next_stats, state_guard=state_guard, defer_restore_wait=defer_restore_wait)
                 for block_id, (record, row_count) in restored.items():
                     slot = next_block_to_slot[block_id]
                     next_slot_steps[slot] = int(record.get("step", 0))
@@ -2321,7 +2344,7 @@ class GPUResidentAdam:
     def flush_persistent_state(self) -> None:
         """Drain asynchronous SSD writes and publish a complete index."""
 
-        with self._state_lock:
+        with self._admission_lock, self._state_lock:
             self._finish_deferred_state_restores()
             self.drain_state_prefetch()
             self._drain_state_encode_queue()
@@ -2332,7 +2355,7 @@ class GPUResidentAdam:
     def export_persistent_state(self, checkpoint_dir: str) -> Optional[Dict[str, Any]]:
         """Save checkpoint moments independently of the eviction persistence policy."""
 
-        with self._state_lock:
+        with self._admission_lock, self._state_lock:
             self._finish_deferred_state_restores()
             self.drain_state_prefetch()
             self._drain_state_encode_queue()
@@ -2368,7 +2391,7 @@ class GPUResidentAdam:
         """Restore the saved resident set without enabling state retention on eviction."""
         from storage.resident_optimizer_checkpoint import iter_verified_resident_blocks
 
-        with self._state_lock:
+        with self._admission_lock, self._state_lock:
             if (self.state_mode != "resident_blocks" or self._persistent_state_enabled
                     or self._ssd_state_store is not None or self._state_extent_enabled):
                 raise RuntimeError("Resident checkpoint restore requires resident_blocks mode")
@@ -2444,7 +2467,7 @@ class GPUResidentAdam:
             return manifest
 
     def close(self) -> None:
-        with self._state_lock:
+        with self._admission_lock, self._state_lock:
             try:
                 self._finish_deferred_state_restores()
                 if self._state_prefetch_manager is not None:
@@ -2738,8 +2761,9 @@ class GPUResidentAdam:
                 "slot clear; recreate it before processing another non-empty step"
             )
 
-        self._wait_deferred_state_restores_on_stream()
-        self._poll_deferred_state_restores()
+        with self._admission_lock:
+            self._wait_deferred_state_restores_on_stream()
+            self._poll_deferred_state_restores()
 
         manager = getattr(gaussians, "gpu_working_set_manager", None)
         if manager is None or manager.local_to_global_idx is None:

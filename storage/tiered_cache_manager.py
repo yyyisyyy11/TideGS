@@ -11,6 +11,8 @@ Manages the CPU RAM layer between GPU and SSD:
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
+from itertools import chain
 from queue import Queue, Empty, Full
 from typing import Dict, List, Set, Optional, Tuple
 import torch
@@ -29,6 +31,23 @@ except ImportError:  # pragma: no cover - standalone lightweight test loader
         def state_payload_from_tensor(tensor, *, codec="fp32_v1", qtile_size=512):
             _ = codec, qtile_size
             return tensor
+
+
+class _StateRead:
+    """A single block's disk read. Access fields under state_payloads_lock."""
+
+    __slots__ = ("version", "event", "done", "record", "users")
+
+    def __init__(self, version):
+        self.version = version
+        self.event = None  # Most reads are uncontended.
+        self.done = False
+        self.record = None  # A completed cold start has no state extent.
+        self.users = 1
+
+    def wake(self):
+        if self.event is not None:
+            self.event.set()
 
 
 class TieredCacheManager:
@@ -111,8 +130,12 @@ class TieredCacheManager:
         self.max_clean_state_cache_bytes = max(0, int(max_clean_state_cache_bytes))
         self._clean_state_read_cache: OrderedDict[int, Tuple[Dict, int]] = OrderedDict()
         self._clean_state_cache_bytes = 0
-        # A mutation during an unlocked SSD read must prevent stale reinsertion.
+        # Only the affected block loses its read generation. The epoch remains
+        # a diagnostic counter, never a fence for an entire batch.
         self._clean_state_cache_epoch = 0
+        self._state_reads: Dict[int, _StateRead] = {}
+        self._state_read_holds: Dict[int, int] = {}
+        self._state_reads_closed = False
         self.state_prefetch_enabled = False
         self._state_flush_barrier = None
         self._state_pending_predicate = None
@@ -205,6 +228,10 @@ class TieredCacheManager:
             'inflight_wait_blocks': 0,
             'inflight_wait_time': 0.0,
             'inflight_fallback_blocks': 0,
+            'state_read_joined_blocks': 0,
+            'state_read_retry_blocks': 0,
+            'state_read_cache_hits': 0,
+            'state_read_storage_blocks': 0,
         }
 
         # Start async worker threads before any cache operation or listener
@@ -326,6 +353,9 @@ class TieredCacheManager:
     def _invalidate_clean_state_locked(self, block_id: int) -> None:
         """Invalidate a read generation; caller holds state_payloads_lock."""
         self._clean_state_cache_epoch += 1
+        flight = self._state_reads.pop(int(block_id), None)
+        if flight is not None:
+            flight.wake()
         entry = self._clean_state_read_cache.pop(int(block_id), None)
         if entry is not None:
             self._clean_state_cache_bytes -= entry[1]
@@ -486,43 +516,171 @@ class TieredCacheManager:
                 self._pop_state_payload_locked(block_id)
                 self._invalidate_clean_state_locked(block_id)
 
-    def state_prefetch(self, block_ids, *, allow_storage: bool = True) -> Dict[int, Dict]:
-        """Return pending, clean cached, then on-disk optimizer state, in order."""
-        self._check_storage_health()
-        block_ids = list(dict.fromkeys(int(b) for b in block_ids))
-        result: Dict[int, Dict] = {}
+    @contextmanager
+    def hold_state_reads(self, block_ids=None):
+        """Keep the active upload batch reusable across the CPU -> GPU handoff.
+
+        This is a lifetime extension only. Queued work never reserves a read.
+        Demand borrows the worker's small live batch until it has claimed bytes.
+        """
         with self.state_payloads_lock:
-            for block_id in block_ids:
-                entry = self.state_payloads.get(block_id)
-                if entry is not None:
-                    state_value, step, version = entry
-                    result[block_id] = {
-                        "payload": state_value,
-                        "step": int(step),
-                        "version": int(version),
-                    }
-                    if torch.is_tensor(state_value):
-                        result[block_id]["tensor"] = state_value
-                elif block_id in self._clean_state_read_cache:
-                    record, _ = self._clean_state_read_cache[block_id]
-                    self._clean_state_read_cache.move_to_end(block_id)
-                    result[block_id] = dict(record)
-            read_epoch = self._clean_state_cache_epoch
-        missing = [b for b in block_ids if b not in result]
-        if allow_storage and missing and hasattr(self.storage, "read_block_states"):
-            payloads = self.storage.read_block_states(missing)
-            missing_set = set(missing)
+            ids = tuple(self._state_read_holds if block_ids is None else block_ids)
+            for block in ids:
+                self._state_read_holds[block] = self._state_read_holds.get(block, 0) + 1
+        try:
+            yield
+        finally:
             with self.state_payloads_lock:
-                # Recheck pending attachments after I/O so newer state wins.
-                attached = self.state_prefetch(missing, allow_storage=False)
-                for block_id, record in payloads.items():
-                    block_id = int(block_id)
-                    if block_id not in missing_set or block_id in attached:
-                        continue
-                    result[block_id] = dict(record)
-                    if read_epoch == self._clean_state_cache_epoch:
-                        self._cache_clean_state_locked(block_id, record)
-                result.update(attached)
+                for block in ids:
+                    self._state_read_holds[block] -= 1
+                    if not self._state_read_holds[block]:
+                        del self._state_read_holds[block]
+                        read = self._state_reads.get(block)
+                        if read is not None and not read.users:
+                            del self._state_reads[block]
+
+    def state_disk_versions(self, blocks):
+        """Use the committed extent version, not an in-progress Gaussian writeback."""
+        getter = getattr(self.storage, "get_block_versions", None)
+        return getter(blocks) if callable(getter) else {}
+
+    def _reserve_state_reads(self, blocks, versions, result, owned, joined, allow_storage):
+        retry = []
+        with self.state_payloads_lock:
+            if self._state_reads_closed:
+                raise RuntimeError("state cache is shut down")
+            for block in blocks:
+                if block in self.state_payloads:
+                    result[block] = self.peek_block_state(block)
+                    continue
+                version = versions.get(block)
+                clean = self._clean_state_read_cache.get(block)
+                read = self._state_reads.get(block)
+                # Our index snapshot may predate a newer caller taking the
+                # cache lock. Never evict its entry or cancel its read.
+                newest = read.version if read else clean[0].get("version") if clean else None
+                if version is not None and newest is not None and newest > version:
+                    retry.append(block)
+                    continue
+                if ((clean and version is not None and clean[0].get("version") != version)
+                        or (read is not None and read.version != version)):
+                    self._invalidate_clean_state_locked(block)
+                    clean = read = None
+                if clean:
+                    self._clean_state_read_cache.move_to_end(block)
+                    result[block] = dict(clean[0])
+                    self.stats['state_read_cache_hits'] += 1
+                    if block in self._state_read_holds and read is None:
+                        read = self._state_reads[block] = _StateRead(version)
+                        read.done, read.record, read.users = True, clean[0], 0
+                elif read is not None and read.done:
+                    if read.record is not None:
+                        result[block] = dict(read.record)
+                    self.stats['state_read_joined_blocks'] += 1
+                elif allow_storage:
+                    if read is None:
+                        owned[block] = self._state_reads[block] = _StateRead(version)
+                    else:
+                        if read.event is None:
+                            read.event = threading.Event()
+                        read.users += 1
+                        joined[block] = read
+                        self.stats['state_read_joined_blocks'] += 1
+        return retry
+
+    def _publish_state_reads(self, owned, records, versions):
+        with self.state_payloads_lock:
+            self.stats['state_read_storage_blocks'] += len(records)
+            for block, read in owned.items():
+                record = records.get(block)
+                if self._state_reads.get(block) is not read:
+                    continue
+                # A writer may have committed just before we took the file
+                # read lock. Accept the latest version actually read, once.
+                version = versions.get(block)
+                loaded = record.get("version") if record is not None else read.version
+                if version is not None and loaded != version:
+                    del self._state_reads[block]
+                else:
+                    read.version = version
+                    if record is not None:
+                        self._cache_clean_state_locked(block, record)
+                        read.record = record
+                    read.done = True
+                read.wake()
+
+    def _release_state_reads(self, reads, *, owner):
+        with self.state_payloads_lock:
+            for block, read in reads.items():
+                read.users -= 1
+                if self._state_reads.get(block) is not read:
+                    continue
+                if owner and not read.done:
+                    # The storage call or publication failed. Never leave a
+                    # waiter parked on a failed owner, even for partial batches.
+                    del self._state_reads[block]
+                    read.wake()
+                elif not read.users and block not in self._state_read_holds:
+                    del self._state_reads[block]
+
+    def state_prefetch(self, block_ids, *, allow_storage: bool = True) -> Dict[int, Dict]:
+        """Resolve pending, clean, and shared disk reads for both state codecs."""
+        self._check_storage_health()
+        pending = list(dict.fromkeys(int(b) for b in block_ids))
+        result: Dict[int, Dict] = {}
+        allow_storage = allow_storage and hasattr(self.storage, "read_block_states")
+        for _ in range(3):
+            if not pending:
+                return result
+            versions = self.state_disk_versions(pending)
+            owned, joined = {}, {}
+            try:
+                retry = self._reserve_state_reads(pending, versions, result, owned, joined, allow_storage)
+                if not owned and not joined and not retry:
+                    return result
+                # Publish our whole disjoint subset before waiting on anybody
+                # else. Never wait with a cache lock or file lock.
+                records = {}
+                if owned:
+                    missing = list(owned)
+                    records = self.storage.read_block_states(missing)
+                    versions = self.state_disk_versions(missing)
+                    self._publish_state_reads(owned, records, versions)
+                for read in joined.values():
+                    read.event.wait()
+                if joined:
+                    self._check_storage_health()
+                    versions = self.state_disk_versions(pending)
+                with self.state_payloads_lock:
+                    if self._state_reads_closed:
+                        raise RuntimeError("state cache is shut down")
+                    for block, read in chain(owned.items(), joined.items()):
+                        if block in self.state_payloads:
+                            result[block] = self.peek_block_state(block)
+                        elif (read.done and self._state_reads.get(block) is read
+                              and versions.get(block) == read.version):
+                            if read.record is not None:
+                                result[block] = dict(read.record)
+                        elif (block in owned and block not in self._state_reads
+                              and versions.get(block) == read.version and
+                              (read.version is None or block not in records
+                               or records[block].get("version") == read.version)):
+                            # A same-version eviction/consume must not trigger
+                            # re-insertion. Only the original reader may finish
+                            # with its snapshot, never a detached waiter.
+                            if block in records:
+                                result[block] = dict(records[block])
+                        else:
+                            retry.append(block)
+                    self.stats['state_read_retry_blocks'] += len(retry)
+                pending = retry
+            finally:
+                if owned:
+                    self._release_state_reads(owned, owner=True)
+                if joined:
+                    self._release_state_reads(joined, owner=False)
+        if pending:
+            raise RuntimeError(f"state reads kept changing for blocks {pending[:8]}")
         return result
 
     def _state_payloads_for_flush(self, block_ids, block_versions) -> Dict[int, Tuple[object, int]]:
@@ -2136,6 +2294,10 @@ class TieredCacheManager:
             time.sleep(0.1)
 
         with self.state_payloads_lock:
+            self._state_reads_closed = True
+            for flight in self._state_reads.values():
+                flight.wake()
+            self._state_reads.clear()
             self.state_payloads.clear()
             self._state_payload_bytes = 0
             self._clean_state_cache_epoch += 1

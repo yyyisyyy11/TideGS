@@ -7,7 +7,7 @@ state lock: a foreground admission may hold that lock while draining us.
 
 from dataclasses import dataclass
 from itertools import islice
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import threading
 import time
 from .state_errors import DecoderBusy
@@ -96,8 +96,9 @@ class StatePrefetchManager:
     budget, including cancelled but not yet completed CUDA allocations.
     """
 
-    def __init__(self, *, fetch, wait_encode, stamp, decoder, batch_size=8):
+    def __init__(self, *, fetch, wait_encode, stamp, decoder, batch_size=8, hold_reads=None):
         self.fetch = fetch
+        self.hold_reads = hold_reads
         self.wait_encode = wait_encode
         self.stamp = stamp
         self.decoder = decoder
@@ -184,7 +185,10 @@ class StatePrefetchManager:
         with self.cv:
             self.paused += 1
         try:
-            yield
+            # Borrow an active upload's CPU records before claiming tickets.
+            # A concurrent upload can finish and drop its lease during eviction.
+            with self.hold_reads() if self.hold_reads else nullcontext():
+                yield
         finally:
             with self.cv:
                 self.paused -= 1
@@ -218,7 +222,8 @@ class StatePrefetchManager:
                     self.release(removed)
                 if work is not None:
                     req, blocks = work
-                    self._prefetch(req, blocks)
+                    with self.hold_reads(blocks) if self.hold_reads else nullcontext():
+                        self._prefetch(req, blocks)
             except BaseException as error:
                 # CPU validation failures remain visible to target admission.
                 with self.cv:
@@ -253,11 +258,22 @@ class StatePrefetchManager:
         if callable(can_stage) and not can_stage():
             self.add(req.target, state_prefetch_dropped=len(blocks))
             return
+        with self.cv:
+            if self.paused or self.stopping or self.requests.get(req.target) is not req:
+                self._stats(req.target)["state_prefetch_dropped"] += len(blocks)
+                return
         started = time.monotonic_ns()
         with state_range("state_prefetch_fetch", req.target):
-            records = self.fetch(blocks)
-        self.add(req.target, state_fetch_ms=(time.monotonic_ns() - started) / 1e6)
-        self.span(req.target, "state_fetch", "state-prefetch-cpu", started)
+            try:
+                records = self.fetch(blocks)
+            except (OSError, EOFError):
+                # Only a speculative file read is retryable. Demand can now
+                # read it directly. Validation, encode and CUDA errors propagate.
+                self.add(req.target, state_prefetch_dropped=len(blocks))
+                return
+            finally:
+                self.add(req.target, state_fetch_ms=(time.monotonic_ns() - started) / 1e6)
+                self.span(req.target, "state_fetch", "state-prefetch-cpu", started)
         return decoder, blocks, stamps, records
 
     def _prepare_candidates(self, req, decoder, blocks, stamps, records):
