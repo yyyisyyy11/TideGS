@@ -330,9 +330,14 @@ class DistributedPipelineCudaSmokeTest(unittest.TestCase):
         trajectories = []
         for mode in ("off", "serial", "micro"):
             values = self._inputs()
+            # A sphere has no rotation signal. Adam can amplify reduction noise
+            # in its near-zero quaternion gradients even on repeated eager runs.
+            scales = values[2]
+            with torch.no_grad():
+                scales.copy_(scales.new_tensor([0.045, 0.08, 0.13]))
             optimizer = torch.optim.Adam(values[:5], lr=1e-3, foreach=False)
             memories, peaks, tensor_counts, worker_counts = [], [], [], []
-            for _ in range(3):
+            for step in range(3):
                 torch.cuda.reset_peak_memory_stats()
                 optimizer.zero_grad(set_to_none=True)
                 if mode == "off":
@@ -346,6 +351,8 @@ class DistributedPipelineCudaSmokeTest(unittest.TestCase):
                 for parameter in values[:5]:
                     if parameter.grad is None:
                         parameter.grad = torch.zeros_like(parameter)
+                if step == 0:
+                    self.assertGreater(values[1].grad.abs().max().item(), 1e-7)
                 optimizer.step()
                 del result
                 gc.collect()
@@ -385,25 +392,27 @@ class DistributedPipelineCudaSmokeTest(unittest.TestCase):
                 "projection_start", "projection_end", "projection_done",
                 "metadata_start", "metadata_end", "payload_start", "payload_end",
                 "exchange_done", "render_start", "render_done", "intermediate_start",
-                "intermediate_done", "c2_payload_start", "c2_payload_end",
-                "final_start", "backward_done",
+                "intermediate_end", "intermediate_done", "c2_payload_start",
+                "c2_payload_end", "c2_done", "final_start", "final_end", "backward_done",
             ):
                 self.assertIsNotNone(snapshot[name], (index, name))
                 self.assertTrue(snapshot[name].query(), (index, name))
+            # The pooled ordering events above have enable_timing=False. Use
+            # the per-stage timestamps recorded just before those signals.
             for ready, consumer in (
-                ("exchange_done", "render_start"),
-                ("intermediate_done", "c2_payload_start"),
+                ("payload_end", "render_start"),
+                ("intermediate_end", "c2_payload_start"),
                 ("c2_payload_end", "final_start"),
             ):
                 self.assertGreaterEqual(snapshot[ready].elapsed_time(snapshot[consumer]), -0.01)
             window_last = min(count - 1, (index // 2) * 2 + 1)
             self.assertGreaterEqual(
-                snapshots[window_last]["projection_done"].elapsed_time(snapshot["render_start"]),
+                snapshots[window_last]["projection_end"].elapsed_time(snapshot["render_start"]),
                 -0.01,
             )
             if index >= 2:
                 self.assertGreaterEqual(
-                    snapshots[index - 2]["backward_done"].elapsed_time(snapshot["projection_start"]),
+                    snapshots[index - 2]["final_end"].elapsed_time(snapshot["projection_start"]),
                     -0.01,
                 )
             if not traced:

@@ -20,6 +20,7 @@ class FakeTensor:
     def __init__(self, values):
         self.values = np.asarray(values, dtype=np.float32)
         self.shape = self.values.shape
+        self.ndim = self.values.ndim
 
     def reshape(self, *shape):
         return FakeTensor(self.values.reshape(*shape))
@@ -67,7 +68,7 @@ def load_functions(namespace, *, engine_source=None):
     backend_functions = [
         node for node in backend.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in {"_stack_cameras", "distributed_rasterize"}
+        and node.name in {"_stack_cameras", "distributed_rasterize", "distributed_rasterize_tensors"}
     ]
     for filename, functions in (
         (ENGINE_PATH, [node for node in engine.body if isinstance(node, ast.FunctionDef)

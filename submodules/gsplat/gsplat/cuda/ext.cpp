@@ -9,6 +9,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // covers native GPU waits (including packed projection's count.item()).
     m.attr("MICRO_PIPELINE_NATIVE_ABI_VERSION") = 1;
     m.attr("MICRO_PIPELINE_NATIVE_BINDING") = "gsplat/cuda/ext.cpp";
+    m.attr("TIDE_TILE_SCHEDULE_ABI_VERSION") = 1;
+    // Packed projection/intersection buffers are still visibility-dependent.
+    // Bump this only when a fixed pair-capacity graph-safe path is added.
+    m.attr("TIDE_FIXED_SHAPE_GRAPH_ABI_VERSION") = 0;
     m.attr("MICRO_PIPELINE_GIL_RELEASED_OPS") = py::make_tuple(
         "projection_ewa_3dgs_packed_fwd", "projection_ewa_3dgs_packed_bwd",
         "spherical_harmonics_fwd", "spherical_harmonics_bwd",

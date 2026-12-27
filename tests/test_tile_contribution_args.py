@@ -49,6 +49,10 @@ def _valid_args(**overrides):
         "tide_tile_contribution_mode": "off",
         "tide_tile_alpha_threshold": 1.0 / 255.0,
         "tide_grad_zero_metrics": False,
+        "tide_tile_schedule": "off",
+        "tide_cuda_graph": "off",
+        "tide_pair_overflow_policy": "eager_split",
+        "tide_pair_capacity": 0,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -81,6 +85,26 @@ class TileContributionArgsTest(unittest.TestCase):
                 self.validate(
                     _valid_args(tide_tile_alpha_threshold=threshold)
                 )
+
+    def test_new_optimization_modes_and_capacity_are_validated(self):
+        self.validate(
+            _valid_args(
+                tide_tile_schedule="heavy_first",
+                tide_cuda_graph="render_loss_backward",
+                tide_pair_overflow_policy="eager_split",
+                tide_pair_capacity=1024,
+            )
+        )
+        invalid = (
+            ("tide_tile_schedule", "bad", "off or heavy_first"),
+            ("tide_cuda_graph", "bad", "off or render_loss_backward"),
+            ("tide_pair_overflow_policy", "bad", "eager_split or error"),
+            ("tide_pair_capacity", -1, ">= 0"),
+        )
+        for name, value, message in invalid:
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self.validate(_valid_args(**{name: value}))
 
 
 if __name__ == "__main__":

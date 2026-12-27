@@ -33,6 +33,7 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
     const uint32_t tile_height,
     const int32_t *__restrict__ tile_offsets, // [I, tile_height, tile_width]
     const int32_t *__restrict__ flatten_ids,  // [n_isects]
+    const int32_t *__restrict__ tile_order,   // [I, tile_height * tile_width]
     scalar_t
         *__restrict__ render_colors, // [I, image_height, image_width, CDIM]
     scalar_t *__restrict__ render_alphas, // [I, image_height, image_width, 1]
@@ -43,10 +44,19 @@ __global__ void rasterize_to_pixels_3dgs_fwd_kernel(
 
     auto block = cg::this_thread_block();
     int32_t image_id = block.group_index().x;
-    int32_t tile_id =
-        block.group_index().y * tile_width + block.group_index().z;
-    uint32_t i = block.group_index().y * tile_size + block.thread_index().y;
-    uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
+    uint32_t tile_y = block.group_index().y;
+    uint32_t tile_x = block.group_index().z;
+    int32_t tile_id = tile_y * tile_width + tile_x;
+    if (tile_order != nullptr) {
+        // grid = {images, rows, columns}. Within one image, y varies
+        // before z in the linear block index. Consume consecutive ranks.
+        const uint32_t slot = tile_x * tile_height + tile_y;
+        tile_id = tile_order[image_id * tile_width * tile_height + slot];
+        tile_y = tile_id / tile_width;
+        tile_x = tile_id - tile_y * tile_width;
+    }
+    uint32_t i = tile_y * tile_size + block.thread_index().y;
+    uint32_t j = tile_x * tile_size + block.thread_index().x;
 
     tile_offsets += image_id * tile_height * tile_width;
     render_colors += image_id * image_height * image_width * CDIM;
@@ -203,6 +213,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
     // intersections
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
+    const at::optional<at::Tensor> tile_order, // [..., tile_height * tile_width]
     // outputs
     at::Tensor renders, // [..., image_height, image_width, channels]
     at::Tensor alphas,  // [..., image_height, image_width]
@@ -259,6 +270,8 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
             tile_height,
             tile_offsets.data_ptr<int32_t>(),
             flatten_ids.data_ptr<int32_t>(),
+            tile_order.has_value() ? tile_order.value().data_ptr<int32_t>()
+                                   : nullptr,
             renders.data_ptr<float>(),
             alphas.data_ptr<float>(),
             last_ids.data_ptr<int32_t>()
@@ -281,6 +294,7 @@ void launch_rasterize_to_pixels_3dgs_fwd_kernel(
         uint32_t tile_size,                                                    \
         const at::Tensor tile_offsets,                                         \
         const at::Tensor flatten_ids,                                          \
+        const at::optional<at::Tensor> tile_order,                             \
         at::Tensor renders,                                                    \
         at::Tensor alphas,                                                     \
         at::Tensor last_ids                                                    \

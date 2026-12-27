@@ -1,5 +1,5 @@
 import math
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import torch
 import torch.distributed
@@ -27,6 +27,7 @@ from .distributed import (
     all_to_all_int32,
     all_to_all_tensor_list,
 )
+from .tile_schedule import tile_pair_counts
 from .utils import depth_to_normal, get_projection_matrix
 
 
@@ -67,6 +68,7 @@ def rasterization(
     # rolling shutter
     rolling_shutter: RollingShutterType = RollingShutterType.GLOBAL,
     viewmats_rs: Optional[Tensor] = None,  # [..., C, 4, 4]
+    tide_pixel_fn: Optional[Callable] = None,
 ) -> Tuple[Tensor, Tensor, Dict]:
     """Rasterize a set of 3D Gaussians (N) to a batch of image planes (C).
 
@@ -736,6 +738,11 @@ def rasterization(
     # print("rank", world_rank, "Before isect_offset_encode")
     isect_offsets = isect_offset_encode(isect_ids, I, tile_width, tile_height)
     isect_offsets = isect_offsets.reshape(batch_dims + (C, tile_height, tile_width))
+    if (getattr(torch, "_tide_gsplat_detailed_metrics", False)
+            and getattr(torch, "_tide_tile_schedule", "off") == "heavy_first"):
+        meta["_tide_tile_pair_counts"] = tile_pair_counts(
+            isect_offsets, int(flatten_ids.numel())
+        )
 
     meta.update(
         {
@@ -754,7 +761,16 @@ def rasterization(
     )
 
     # print("rank", world_rank, "Before rasterize_to_pixels")
-    if colors.shape[-1] > channel_chunk:
+    if tide_pixel_fn is not None:
+        # Projection, communication and sorting are complete. Only this local
+        # RGB pixel stage can be substituted by the TideGS training graph.
+        if not packed or with_eval3d or render_mode != "RGB" or absgrad or colors.shape[-1] != 3:
+            raise ValueError("tide_pixel_fn requires packed RGB 3DGS without absgrad")
+        render_colors, render_alphas = tide_pixel_fn(
+            means2d, conics, colors, opacities, width, height, tile_size,
+            isect_offsets, flatten_ids, backgrounds=backgrounds, packed=True, absgrad=False,
+        )
+    elif colors.shape[-1] > channel_chunk:
         # slice into chunks
         n_chunks = (colors.shape[-1] + channel_chunk - 1) // channel_chunk
         render_colors, render_alphas = [], []

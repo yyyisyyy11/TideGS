@@ -43,7 +43,11 @@ from .gsplat_backend import (
     distributed_rasterization_pipeline,
     prepare_distributed_camera_layout,
     projection_elapsed_ms,
+    supports_fixed_shape_cuda_graph,
 )
+from .cuda_graph import FixedShapeCudaGraphCache, PixelGraphStep
+from .pair_capacity import INT32_PAIR_LIMIT, choose_safe_microbatch, projection_pair_upper_bound
+from .tile_schedule import tile_load_summary
 from strategies.tide_engine.optimizer_clock import _positive_index, optimizer_step_from_iteration
 
 
@@ -454,8 +458,12 @@ def _batch_contract_static_config(args, local_count):
     raw_mode = str(getattr(args, "tide_forward_pipeline", "off")).strip().lower()
     pipeline_mode = "micro" if raw_mode == "pc1" else raw_mode
     buffers = int(getattr(args, "tide_pipeline_buffer_count", 2))
+    # Different overflow settings could send peers into different numbers of
+    # NCCL exchanges even when the requested camera schedules match.
     config = (algorithm, batch_size, raw_microbatch,
-              pipeline_mode, buffers if pipeline_mode == "micro" else None)
+              pipeline_mode, buffers if pipeline_mode == "micro" else None,
+              int(getattr(args, "tide_pair_capacity", 0) or 0),
+              str(getattr(args, "tide_pair_overflow_policy", "eager_split")).lower())
     cached = getattr(args, "_tide_batch_contract_static_cache", None)
     if cached is not None and cached[0] == config:
         return cached
@@ -500,7 +508,7 @@ def _validate_distributed_batch_contract(
     try:
         config, static_digest = _batch_contract_static_config(args, len(batched_cameras))
         (algorithm, batch_size, microbatch,
-         pipeline_mode, effective_buffers) = config
+         pipeline_mode, effective_buffers, pair_capacity, pair_policy) = config
         expected_step = optimizer_step_from_iteration(int(plan.iteration), batch_size)
         if optimizer_step is not None:
             optimizer_step = _positive_index(optimizer_step, "optimizer_step")
@@ -527,6 +535,8 @@ def _validate_distributed_batch_contract(
             "microbatch": microbatch,
             "pipeline_mode": pipeline_mode,
             "pipeline_buffer_count": effective_buffers,
+            "pair_capacity": pair_capacity,
+            "pair_overflow_policy": pair_policy,
             "global_s1": tuple(int(value) for value in plan.global_s1_camera_ids),
         }
         schedule_digest = _batch_contract_schedule_digest(contract["global_s1"])
@@ -839,8 +849,47 @@ def train_distributed_tide_batch(
             context,
             phase="resident preparation",
             error=setup_error,
-            row_count=participation_rows if pipeline_mode == "micro" else None,
+            row_count=participation_rows,
         )
+
+    requested_microbatch = int(microbatch)
+    # The resident-status collective already returns each rank's row count.
+    # Batch validation made the camera count and capacity policy identical.
+    global_participation_rows = max(participation_by_rank)
+    try:
+        configured_capacity = int(getattr(args, "tide_pair_capacity", 0) or 0)
+        projection_limit = min(configured_capacity or INT32_PAIR_LIMIT, INT32_PAIR_LIMIT)
+        safe_microbatch, pair_overflow = choose_safe_microbatch(
+            local_camera_count=len(batched_cameras),
+            requested_microbatch=requested_microbatch,
+            participation_rows=global_participation_rows,
+            world_size=int(context.world_size),
+            pair_capacity=projection_limit,
+            policy=str(getattr(args, "tide_pair_overflow_policy", "eager_split")),
+        )
+        if safe_microbatch is None:
+            # Even one view exceeds the optional fixed buffer. Use the dynamic
+            # eager path for one camera per rank. The int32 limit still applies.
+            projection_limit = INT32_PAIR_LIMIT
+            safe_microbatch = 1
+        microbatch = int(safe_microbatch)
+        pair_upper_bound = projection_pair_upper_bound(
+            participation_rows=global_participation_rows,
+            local_cameras=microbatch,
+            world_size=int(context.world_size),
+        )
+        if pair_upper_bound > projection_limit:
+            raise OverflowError(
+                "packed projection exceeds int32 even with one camera per rank: "
+                f"pairs={pair_upper_bound} capacity={projection_limit}"
+            )
+    except (ValueError, OverflowError) as error:
+        raise RuntimeError(
+            "Distributed TideGS projection pair capacity resolution failed: "
+            f"{type(error).__name__}: {error}"
+        ) from error
+    if backgrounds is not None and microbatch != requested_microbatch:
+        backgrounds = backgrounds[:microbatch]
 
     image_width = int(utils.get_img_width())
     image_height = int(utils.get_img_height())
@@ -952,6 +1001,51 @@ def train_distributed_tide_batch(
     tile_alpha_threshold = float(
         getattr(args, "tide_tile_alpha_threshold", 1.0 / 255.0)
     )
+    cuda_graph_mode = str(getattr(args, "tide_cuda_graph", "off")).lower()
+    graph_fixed_shape_supported = (
+        supports_fixed_shape_cuda_graph(pipeline_mode) if cuda_graph_mode != "off" else False
+    )
+    graph_cache = getattr(gaussians, "_tide_cuda_graph_cache", None)
+    if (
+        not isinstance(graph_cache, FixedShapeCudaGraphCache)
+        or bool(graph_cache.enabled) != (cuda_graph_mode != "off")
+    ):
+        graph_cache = FixedShapeCudaGraphCache(enabled=cuda_graph_mode != "off")
+        gaussians._tide_cuda_graph_cache = graph_cache
+    graph_capture_allowed = (
+        cuda_graph_mode == "render_loss_backward"
+        and graph_fixed_shape_supported
+        and not metrics_writer.enabled
+        and not grad_zero_sample_due
+        and not partial_grad_sample_due
+        and not pair_overflow
+    )
+    if graph_cache.enabled and not graph_capture_allowed:
+        graph_cache.eager_count += microbatch_count
+
+    def pixel_step(cameras):
+        if not graph_capture_allowed:
+            return None
+        return PixelGraphStep(
+            graph_cache, active_rows=owner_active_rows,
+            sh_degree=gaussians.active_sh_degree, pair_limit=projection_limit,
+            targets=[camera.original_image for camera in cameras],
+            loss_fn=torch_compiled_loss,
+        )
+
+    tile_pair_counts_for_metrics = []
+
+    def record_tile_schedule(meta) -> None:
+        if (
+            not metrics_writer.enabled
+            or str(getattr(args, "tide_tile_schedule", "heavy_first")).lower()
+            != "heavy_first"
+        ):
+            return
+        counts = meta.get("_tide_tile_pair_counts") if isinstance(meta, dict) else None
+        if torch.is_tensor(counts) and counts.numel():
+            tile_pair_counts_for_metrics.append(counts.detach().reshape(-1))
+
     projection_cull_survivor_mask = (
         torch.zeros((owner_active_rows,), dtype=torch.bool, device=probe_device)
         if grad_zero_sample_due
@@ -990,12 +1084,13 @@ def train_distributed_tide_batch(
         local_cameras = int(len(cameras))
         global_cameras = local_cameras * int(context.world_size)
         pair_upper_bound = participation_rows * global_cameras
-        if pair_upper_bound > np.iinfo(np.int32).max:
+        if pair_upper_bound > projection_limit:
             raise RuntimeError(
-                "gsplat packed projection int32 capacity exceeded: "
+                "gsplat packed projection pair capacity exceeded: "
                 f"rank={context.rank} phase={phase} "
                 f"gaussians={participation_rows} "
-                f"global_cameras={global_cameras} pairs={pair_upper_bound}"
+                f"global_cameras={global_cameras} pairs={pair_upper_bound} "
+                f"capacity={projection_limit}"
             )
         if int(optimizer_step) > 1 or microbatch_index != 0:
             return
@@ -1173,7 +1268,12 @@ def train_distributed_tide_batch(
             )
             forward_submit_ns = time.perf_counter_ns() if timeline_enabled else None
             forward_start = handle.state["projection_start"]
-            rendered, _, meta = handle.wait_and_render(deadline=deadline)
+            step = pixel_step(cameras)
+            if step is None:
+                rendered, _, meta = handle.wait_and_render(deadline=deadline)
+            else:
+                rendered, _, meta = handle.wait_and_render(deadline=deadline, tide_pixel_fn=step)
+            record_tile_schedule(meta)
             forward_ranges.append(
                 (forward_start, handle.render_done, forward_submit_ns, cameras)
             )
@@ -1193,6 +1293,12 @@ def train_distributed_tide_batch(
                         participation_rows=participation_rows,
                         uses_sentinel=uses_sentinel,
                     )
+            if step is not None and step.gradients is not None:
+                detached_losses.extend(step.losses)
+                handle.intermediate_backward(
+                    None, deadline=deadline, rgb_only=True, pixel_gradients=step.gradients,
+                )
+                return
             loss_start = torch.cuda.Event(enable_timing=True) if metrics_writer.enabled else None
             loss_end = torch.cuda.Event(enable_timing=True) if metrics_writer.enabled else None
             loss_submit_ns = time.perf_counter_ns() if timeline_enabled else None
@@ -1309,8 +1415,10 @@ def train_distributed_tide_batch(
             forward_end = torch.cuda.Event(enable_timing=True) if metrics_writer.enabled else None
             if metrics_writer.enabled:
                 forward_start.record()
+            step = pixel_step(cameras)
             with tide_range("tide.cpu.projection.submit"):
                 rendered, _, meta = distributed_rasterize(
+                    tide_pixel_fn=step,
                     means=leaves["xyz"],
                     quats=rotations,
                     scales=scales,
@@ -1323,6 +1431,7 @@ def train_distributed_tide_batch(
                     background=backgrounds,
                     radius_clip=float(getattr(args, "radius_clip", 0.0)),
                 )
+            record_tile_schedule(meta)
             if metrics_writer.enabled:
                 forward_end.record()
             forward_ranges.append(
@@ -1332,10 +1441,15 @@ def train_distributed_tide_batch(
             loss_end = torch.cuda.Event(enable_timing=True) if metrics_writer.enabled else None
             if metrics_writer.enabled:
                 loss_start.record()
-            micro_losses = []
-            for local_index, camera in enumerate(cameras):
-                image = rendered[local_index].permute(2, 0, 1).contiguous()
-                micro_losses.append(torch_compiled_loss(image, camera.original_image))
+            if step is not None and step.gradients is not None:
+                micro_losses = step.losses
+            else:
+                micro_losses = [
+                    torch_compiled_loss(
+                        rendered[local_index].permute(2, 0, 1).contiguous(), camera.original_image
+                    )
+                    for local_index, camera in enumerate(cameras)
+                ]
             if metrics_writer.enabled:
                 loss_end.record()
             loss_ranges.append(
@@ -1390,7 +1504,10 @@ def train_distributed_tide_batch(
             backward_end = torch.cuda.Event(enable_timing=True) if metrics_writer.enabled else None
             if metrics_writer.enabled:
                 backward_start.record()
-            torch.stack(micro_losses).sum().backward()
+            if step is not None and step.gradients is not None:
+                step.backward()
+            else:
+                torch.stack(micro_losses).sum().backward()
             if partial_grad_sample_due:
                 partial_total, partial_all_zero = consume_partial_gradient_metrics(meta)
                 partial_records_total += int(partial_total)
@@ -1422,7 +1539,7 @@ def train_distributed_tide_batch(
         del (
             rendered,
             meta,
-            image,
+            step,
             micro_losses,
             scales,
             rotations,
@@ -1876,6 +1993,10 @@ def train_distributed_tide_batch(
                     detail="h2d_plus_gpu_unpack",
                 )
     optimizer_timing = optimizer.take_state_timing_deltas()
+    tile_summary = tile_load_summary(
+        torch.cat(tile_pair_counts_for_metrics).cpu().tolist()
+        if tile_pair_counts_for_metrics else ()
+    )
     metrics_row = {
         "iteration": iteration,
         **state_prefetch_metrics,
@@ -1883,6 +2004,17 @@ def train_distributed_tide_batch(
         "optimizer_algorithm": optimizer_algorithm,
         "optimizer_step": optimizer_step,
         "local_cameras": len(batched_cameras),
+        "requested_microbatch": int(requested_microbatch),
+        "effective_microbatch": int(microbatch),
+        "pair_upper_bound": int(pair_upper_bound),
+        "pair_overflow_fallback": int(pair_overflow),
+        "cuda_graph_mode": str(cuda_graph_mode),
+        "cuda_graph_fixed_shape_supported": int(graph_fixed_shape_supported),
+        "cuda_graph_capture_count": int(graph_cache.capture_count),
+        "cuda_graph_replay_count": int(graph_cache.replay_count),
+        "cuda_graph_eager_count": int(graph_cache.eager_count),
+        "cuda_graph_capture_failures": int(graph_cache.capture_failures),
+        **tile_summary,
         "cap_uncapped_active_set": int(str(getattr(args, "paper_resident_selection_policy", "")) == "passthrough_active_set"),
         "cap_global_blocks": int(args.paper_resident_capacity_blocks),
         "cap_per_rank_blocks": 0,
@@ -2029,10 +2161,21 @@ def train_distributed_tide_batch(
         **step_stats,
         "rank": context.rank,
         "local_cameras": len(batched_cameras),
+        "requested_microbatch": int(requested_microbatch),
+        "effective_microbatch": int(microbatch),
+        "pair_upper_bound": int(pair_upper_bound),
+        "pair_overflow_fallback": int(pair_overflow),
         "resident_blocks": len(target_resident),
         "active_blocks": len(active_blocks),
         "gradient_participation_rows": int(gradient_active.numel()),
         "collective_participation_rows": participation_rows,
         "uses_zero_opacity_sentinel": uses_sentinel,
+        "cuda_graph_fixed_shape_supported": int(graph_fixed_shape_supported),
+        "cuda_graph_capture_count": graph_cache.capture_count,
+        "cuda_graph_replay_count": graph_cache.replay_count,
+        "cuda_graph_eager_count": graph_cache.eager_count,
+        "cuda_graph_capture_failures": graph_cache.capture_failures,
+        "cuda_graph_warmup_count": graph_cache.warmup_count,
+        "cuda_graph_capacity_misses": graph_cache.capacity_misses,
     }
     return detached_losses, list(range(len(batched_cameras))), float(owner_active_rows)

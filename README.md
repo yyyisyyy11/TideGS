@@ -40,6 +40,46 @@ is per rank. At batch size 32, 32,000 camera iterations give 1,000 updates.
 Run `bash scripts/train_matrixcity_1b.sh --help` for checkpoint and resume options.
 Use a complete checkpoint to resume training. The working cache is mutable.
 
+### Distributed rendering
+
+Heavy-first scheduling is enabled by default for Gaussian-sharded training.
+It orders tiles within each camera by decreasing intersection count. Ties
+retain tile ID order and the depth order inside each tile is unchanged.
+Rebuild the bundled gsplat extension after upgrading an existing checkout.
+
+```bash
+(cd submodules/gsplat && python setup.py build_ext --inplace --force)
+```
+
+| MatrixCity script | Python training argument | Default | Other values |
+| --- | --- | --- | --- |
+| `--tile-schedule` | `--tide_tile_schedule` | `heavy_first` | `off` for the original grid order and older extensions |
+| `--cuda-graph` | `--tide_cuda_graph` | `off` | `render_loss_backward` |
+| `--pair-overflow-policy` | `--tide_pair_overflow_policy` | `eager_split` | `error` |
+| `--pair-capacity` | `--tide_pair_capacity` | `0` (int32 limit) | A positive projection pair limit |
+
+All ranks use the same camera microbatch when splitting. If a single
+camera per rank exceeds the configured limit, training uses dynamically
+allocated eager buffers. Exceeding the int32 limit even then stops the batch.
+The global batch, Gaussian count and number of Adam updates stay unchanged.
+
+The optional CUDA graph covers rank-local RGB rendering, L1/SSIM loss and
+backward to the projected attributes. Projection, depth sorting, communication,
+Gaussian backward, Adam and cache transitions stay outside the graph.
+New layouts warm up before capture. The per-rank `[CUDA GRAPH]` log separates
+first captures from replays. Summary, light timeline and detailed metric modes
+use eager execution, as do gradient sampling and overflow batches.
+With metrics enabled, tile percentiles and max-to-mean load imbalance are
+reported per rank. The global summary takes the maximum across ranks for
+these values.
+
+Run the two-GPU numerical checks from the repository root after installation.
+
+```bash
+PYTHONPATH="$PWD/submodules/gsplat:$PWD/submodules/clm_kernels:$PWD/submodules/simple-knn:$PWD:${PYTHONPATH:-}" \
+TIDE_SMOKE_GRAPH=1 torchrun --standalone --nproc_per_node=2 tools/run_distributed_pair_smoke.py
+```
+
 ## Evaluate and test
 
 ```bash

@@ -61,6 +61,10 @@ START_CHECKPOINT=""
 DISTRIBUTED_MODE="${DISTRIBUTED_MODE:-off}"
 CAMERA_ASSIGNMENT="${CAMERA_ASSIGNMENT:-gaussian_balanced}"
 CAMERA_MICROBATCH="${CAMERA_MICROBATCH:-4}"
+TILE_SCHEDULE="heavy_first"
+CUDA_GRAPH="off"
+PAIR_OVERFLOW_POLICY="eager_split"
+PAIR_CAPACITY=0
 OWNER_BALANCE_SAMPLES="${OWNER_BALANCE_SAMPLES:-256}"
 
 usage() {
@@ -80,6 +84,10 @@ Options:
   --distributed-mode MODE     off|gaussian_sharded (default: ${DISTRIBUTED_MODE})
   --camera-assignment MODE    equal|gaussian_balanced (default: ${CAMERA_ASSIGNMENT})
   --camera-microbatch N       Cameras per rank per gsplat call (default: ${CAMERA_MICROBATCH})
+  --tile-schedule MODE        heavy_first (default) or off
+  --cuda-graph MODE           off (default) or render_loss_backward
+  --pair-overflow-policy MODE eager_split (default) or error
+  --pair-capacity N           Projection pair limit (0 uses the int32 limit)
   --owner-balance-samples N   Legacy option; stable owner assignment ignores it
   --run-tag TAG               Experiment tag (default: timestamped)
   --root DIR                  Large output root (default: ${ROOT}); if DIR is the code repo, use sibling TideGS-runs
@@ -146,6 +154,10 @@ while [[ $# -gt 0 ]]; do
     --distributed-mode) DISTRIBUTED_MODE="$2"; shift 2 ;;
     --camera-assignment) CAMERA_ASSIGNMENT="$2"; shift 2 ;;
     --camera-microbatch) CAMERA_MICROBATCH="$2"; shift 2 ;;
+    --tile-schedule) TILE_SCHEDULE="$2"; shift 2 ;;
+    --cuda-graph) CUDA_GRAPH="$2"; shift 2 ;;
+    --pair-overflow-policy) PAIR_OVERFLOW_POLICY="$2"; shift 2 ;;
+    --pair-capacity) PAIR_CAPACITY="$2"; shift 2 ;;
     --owner-balance-samples) OWNER_BALANCE_SAMPLES="$2"; shift 2 ;;
     --run-tag) RUN_TAG="$2"; shift 2 ;;
     --root)
@@ -253,6 +265,22 @@ case "${DISTRIBUTED_MODE}" in
   off|gaussian_sharded) ;;
   *) echo "Invalid --distributed-mode '${DISTRIBUTED_MODE}'" >&2; usage >&2; exit 1 ;;
 esac
+case "${TILE_SCHEDULE}" in
+  heavy_first|off) ;;
+  *) echo "Invalid --tile-schedule '${TILE_SCHEDULE}'" >&2; exit 1 ;;
+esac
+case "${CUDA_GRAPH}" in
+  off|render_loss_backward) ;;
+  *) echo "Invalid --cuda-graph '${CUDA_GRAPH}'" >&2; exit 1 ;;
+esac
+case "${PAIR_OVERFLOW_POLICY}" in
+  eager_split|error) ;;
+  *) echo "Invalid --pair-overflow-policy '${PAIR_OVERFLOW_POLICY}'" >&2; exit 1 ;;
+esac
+if [[ ! "${PAIR_CAPACITY}" =~ ^[0-9]+$ ]]; then
+  echo "--pair-capacity must be a nonnegative integer" >&2
+  exit 1
+fi
 case "${CAMERA_ASSIGNMENT}" in
   equal|gaussian_balanced) ;;
   *) echo "Invalid --camera-assignment '${CAMERA_ASSIGNMENT}'" >&2; usage >&2; exit 1 ;;
@@ -415,6 +443,10 @@ append_train_command() {
     if [[ "${DISTRIBUTED_MODE}" == "gaussian_sharded" ]]; then
       printf '  --tide_camera_assignment %q \\\n' "${CAMERA_ASSIGNMENT}"
       printf '  --tide_camera_microbatch %q \\\n' "${CAMERA_MICROBATCH}"
+      printf '  --tide_tile_schedule %q \\\n' "${TILE_SCHEDULE}"
+      printf '  --tide_cuda_graph %q \\\n' "${CUDA_GRAPH}"
+      printf '  --tide_pair_overflow_policy %q \\\n' "${PAIR_OVERFLOW_POLICY}"
+      printf '  --tide_pair_capacity %q \\\n' "${PAIR_CAPACITY}"
       printf '  --tide_owner_balance_samples %q \\\n' "${OWNER_BALANCE_SAMPLES}"
     fi
     printf '  --projection_max_cameras_per_chunk %q \\\n' "${PROJECTION_CHUNK}"

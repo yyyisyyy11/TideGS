@@ -248,6 +248,10 @@ class AuxiliaryParams(ParamGroup):
         self.tide_grad_stats_chunk_rows = 262144  # Bound temporary memory while scanning gradient rows
         self.tide_tile_contribution_mode = "off"  # {off, profile, apply}; tile-level alpha visibility filter
         self.tide_tile_alpha_threshold = 1.0 / 255.0  # Match gsplat's per-pixel alpha cutoff
+        self.tide_tile_schedule = "heavy_first"  # {off, heavy_first}; reorder tiles by pair cost
+        self.tide_cuda_graph = "off"  # {off, render_loss_backward}; fixed-shape local graph replay
+        self.tide_pair_overflow_policy = "eager_split"  # {eager_split, error}
+        self.tide_pair_capacity = 0  # 0 uses gsplat's int32 packed-pair limit
         self.tide_force_active_sh_degree = -1  # Diagnostic override in [-1, sh_degree]; -1 keeps the normal schedule
         self.tide_block_cull_backend = "cpu"  # {cpu, gpu}; frustum block cull backend
         self.tide_block_cull_camera_chunk = 8  # GPU cull cameras per chunk
@@ -628,6 +632,24 @@ def init_args(args):
         assert 0.0 < args.tide_tile_alpha_threshold <= 1.0 / 255.0, (
             "tide_tile_alpha_threshold must be in (0, 1/255]"
         )
+    if hasattr(args, "tide_tile_schedule"):
+        args.tide_tile_schedule = str(args.tide_tile_schedule).lower()
+        assert args.tide_tile_schedule in {"off", "heavy_first"}, (
+            "tide_tile_schedule must be off or heavy_first"
+        )
+    if hasattr(args, "tide_cuda_graph"):
+        args.tide_cuda_graph = str(args.tide_cuda_graph).lower()
+        assert args.tide_cuda_graph in {"off", "render_loss_backward"}, (
+            "tide_cuda_graph must be off or render_loss_backward"
+        )
+    if hasattr(args, "tide_pair_overflow_policy"):
+        args.tide_pair_overflow_policy = str(args.tide_pair_overflow_policy).lower()
+        assert args.tide_pair_overflow_policy in {"eager_split", "error"}, (
+            "tide_pair_overflow_policy must be eager_split or error"
+        )
+    if hasattr(args, "tide_pair_capacity"):
+        args.tide_pair_capacity = int(args.tide_pair_capacity)
+        assert args.tide_pair_capacity >= 0, "tide_pair_capacity must be >= 0"
     if hasattr(args, "paper_resident_selection_policy"):
         args.paper_resident_selection_policy = str(args.paper_resident_selection_policy).lower()
         if args.paper_resident_selection_policy == "topc":

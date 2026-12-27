@@ -21,6 +21,7 @@ TILE_CONTRIBUTION_FIXES = (
     "_tide_original_projection_radii",
     "_tide_radius_mask",
 )
+TILE_SCHEDULE_MODES = ("off", "heavy_first")
 PARTIAL_GRADIENT_FIX = "_tide_begin_partial_gradient_metrics"
 PARTIAL_GRADIENT_CONTEXT = "_tide_partial_gradient_context"
 
@@ -296,6 +297,25 @@ def require_gsplat_cuda_backend():
     return _C
 
 
+@lru_cache(maxsize=2)
+def supports_fixed_shape_cuda_graph(pipeline_mode: str = "off") -> bool:
+    """Check the local pixel boundary, never assume packed projection is capturable."""
+    try:
+        backend = require_gsplat_cuda_backend()
+        if not all(callable(getattr(backend, "rasterize_to_pixels_3dgs_" + stage, None))
+                   for stage in ("fwd", "bwd")):
+            return False
+        if pipeline_mode == "micro":
+            from gsplat.distributed_pipeline import DistributedRasterizationHandle as Handle
+            return (
+                "tide_pixel_fn" in inspect.signature(Handle.wait_and_render).parameters
+                and "pixel_gradients" in inspect.signature(Handle.intermediate_backward).parameters
+            )
+        return "tide_pixel_fn" in inspect.signature(require_distributed_gsplat().rasterization).parameters
+    except (ImportError, RuntimeError, AttributeError, TypeError, ValueError):
+        return False
+
+
 def prepare_distributed_gsplat(
     context,
     *,
@@ -304,6 +324,7 @@ def prepare_distributed_gsplat(
     enable_partial_grad_metrics: bool = False,
     tile_contribution_mode: str = "off",
     tile_alpha_threshold: float = 1.0 / 255.0,
+    tile_schedule: str = "heavy_first",
 ) -> None:
     """Serialize first-time CUDA extension setup across local ranks."""
     gsplat = require_distributed_gsplat()
@@ -313,8 +334,16 @@ def prepare_distributed_gsplat(
     torch._tide_partial_grad_metrics_sample = False
     torch._tide_begin_partial_gradient_metrics = begin_partial_gradient_metrics
     tile_contribution_mode = str(tile_contribution_mode).lower()
+    tile_schedule = str(tile_schedule).lower()
+    if tile_schedule not in TILE_SCHEDULE_MODES:
+        raise ValueError(
+            f"tile_schedule must be one of {TILE_SCHEDULE_MODES}; got {tile_schedule!r}"
+        )
     torch._tide_tile_contribution_mode = tile_contribution_mode
     torch._tide_tile_alpha_threshold = float(tile_alpha_threshold)
+    # The patched pinned gsplat kernels consume this policy when building a
+    # stable tile permutation.  ``off`` keeps the original launch order.
+    torch._tide_tile_schedule = tile_schedule
     if tile_contribution_mode != "off":
         from clm_kernels import tile_contribution_mask
 
@@ -331,7 +360,16 @@ def prepare_distributed_gsplat(
         error = None
         if context.rank == loader_rank:
             try:
-                require_gsplat_cuda_backend()
+                backend = require_gsplat_cuda_backend()
+                if (
+                    tile_schedule == "heavy_first"
+                    and int(getattr(backend, "TIDE_TILE_SCHEDULE_ABI_VERSION", 0)) < 1
+                ):
+                    raise RuntimeError(
+                        "heavy_first tile scheduling requires rebuilding the "
+                        "pinned gsplat CUDA extension. To use the old extension, "
+                        "pass --tide_tile_schedule off."
+                    )
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"
         error = context.broadcast_object(error, src=loader_rank)
@@ -379,20 +417,65 @@ def distributed_rasterize(
     sh_degree: int,
     background: torch.Tensor | None,
     radius_clip: float = 0.0,
+    tide_pixel_fn=None,
 ):
-    gsplat = require_distributed_gsplat()
     cameras, viewmats, intrinsics = _stack_cameras(cameras)
     backgrounds = background
     if background is not None and background.shape != (len(cameras), 3):
         backgrounds = background.reshape(1, 3).expand(len(cameras), 3).contiguous()
-    return gsplat.rasterization(
+    return distributed_rasterize_tensors(
+        means=means,
+        quats=quats,
+        scales=scales,
+        opacities=opacities,
+        sh_coefficients=sh_coefficients,
+        viewmats=viewmats,
+        Ks=intrinsics,
+        width=width,
+        height=height,
+        sh_degree=sh_degree,
+        backgrounds=backgrounds,
+        radius_clip=radius_clip,
+        tide_pixel_fn=tide_pixel_fn,
+    )
+
+
+def distributed_rasterize_tensors(
+    *,
+    means: torch.Tensor,
+    quats: torch.Tensor,
+    scales: torch.Tensor,
+    opacities: torch.Tensor,
+    sh_coefficients: torch.Tensor,
+    viewmats: torch.Tensor,
+    Ks: torch.Tensor,
+    width: int,
+    height: int,
+    sh_degree: int,
+    backgrounds: torch.Tensor | None,
+    radius_clip: float = 0.0,
+    distributed: bool = True,
+    tide_pixel_fn=None,
+):
+    """Keep data-dependent projection and sorting outside the local pixel graph."""
+
+    gsplat = require_distributed_gsplat()
+    if viewmats.ndim != 3 or viewmats.shape[-2:] != (4, 4):
+        raise ValueError("viewmats must have shape [C, 4, 4]")
+    if Ks.ndim != 3 or Ks.shape[-2:] != (3, 3):
+        raise ValueError("Ks must have shape [C, 3, 3]")
+    if viewmats.shape[0] != Ks.shape[0]:
+        raise ValueError("viewmats and Ks camera counts must match")
+    if backgrounds is not None and backgrounds.shape != (viewmats.shape[0], 3):
+        raise ValueError("backgrounds must have shape [C, 3]")
+    raster_kwargs = dict(
         means=means,
         quats=quats,
         scales=scales,
         opacities=opacities,
         colors=sh_coefficients,
         viewmats=viewmats,
-        Ks=intrinsics,
+        Ks=Ks,
         width=int(width),
         height=int(height),
         near_plane=0.01,
@@ -402,8 +485,11 @@ def distributed_rasterize(
         packed=True,
         backgrounds=backgrounds,
         sparse_grad=False,
-        distributed=True,
+        distributed=bool(distributed),
     )
+    if tide_pixel_fn is not None:
+        raster_kwargs["tide_pixel_fn"] = tide_pixel_fn
+    return gsplat.rasterization(**raster_kwargs)
 
 
 def distributed_rasterization_pipeline(

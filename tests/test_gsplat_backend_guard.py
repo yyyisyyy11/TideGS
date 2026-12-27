@@ -210,7 +210,8 @@ class GsplatBackendGuardTest(unittest.TestCase):
                 "clm_kernels": types.SimpleNamespace(tile_contribution_mask=object()),
             }),
             mock.patch.object(BACKEND, "torch", types.SimpleNamespace()),
-            mock.patch.object(BACKEND, "require_gsplat_cuda_backend") as cuda,
+            mock.patch.object(BACKEND, "require_gsplat_cuda_backend",
+                              return_value=types.SimpleNamespace(TIDE_TILE_SCHEDULE_ABI_VERSION=1)) as cuda,
             mock.patch.object(BACKEND.inspect, "getsource", return_value=source_text) as source,
         ):
             BACKEND.prepare_distributed_gsplat(
@@ -219,6 +220,26 @@ class GsplatBackendGuardTest(unittest.TestCase):
             )
             source.assert_called_once_with(gsplat.rasterization)
             cuda.assert_called_once_with()
+
+    def test_heavy_first_requires_patched_cuda_but_off_accepts_legacy(self):
+        context = types.SimpleNamespace(
+            world_size=1, rank=0, broadcast_object=lambda value, src: value
+        )
+        backend = types.SimpleNamespace()
+        with (
+            mock.patch.dict(sys.modules, {"gsplat": self.gsplat()}),
+            mock.patch.object(BACKEND, "torch", types.SimpleNamespace()),
+            mock.patch.object(BACKEND, "require_gsplat_cuda_backend", return_value=backend),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "heavy_first.*rebuilding.*--tide_tile_schedule off"):
+                BACKEND.prepare_distributed_gsplat(context)
+            BACKEND.prepare_distributed_gsplat(context, tile_schedule="off")
+            self.assertEqual(BACKEND.torch._tide_tile_schedule, "off")
+            backend.TIDE_TILE_SCHEDULE_ABI_VERSION = 1
+            BACKEND.prepare_distributed_gsplat(context)
+            self.assertEqual(BACKEND.torch._tide_tile_schedule, "heavy_first")
+            BACKEND.prepare_distributed_gsplat(context, tile_schedule="off")
+            self.assertEqual(BACKEND.torch._tide_tile_schedule, "off")
 
     def test_pipeline_timing_supports_new_and_legacy_constructors(self):
         class LegacyPipeline:

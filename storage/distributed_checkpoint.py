@@ -1081,6 +1081,12 @@ def write_distributed_incremental_checkpoint(
                 "block_version_semantics": "monotonic_gpu_cpu_ssd",
                 "camera_assignment": str(args.tide_camera_assignment),
                 "camera_microbatch": int(args.tide_camera_microbatch),
+                # Execution settings are recorded for reproducibility. They
+                # do not affect checkpoint compatibility or optimizer state.
+                "tile_schedule": str(getattr(args, "tide_tile_schedule", "heavy_first")),
+                "cuda_graph": str(getattr(args, "tide_cuda_graph", "off")),
+                "pair_overflow_policy": str(getattr(args, "tide_pair_overflow_policy", "eager_split")),
+                "pair_capacity": int(getattr(args, "tide_pair_capacity", 0)),
                 "block_owner": owner_file.name,
                 "block_owner_sha256": _sha256_file(owner_file),
                 "block_bounds": bounds_file.name,

@@ -89,6 +89,25 @@ class MatrixCityRunnerTest(unittest.TestCase):
         self.assertIn("--tide_distributed_mode gaussian_sharded", commands)
         self.assertIn("--tide_camera_microbatch 2", commands)
         self.assertIn("_dist4_gaussian_balanced", plan)
+        self.assertIn("--tide_tile_schedule heavy_first", commands)
+        self.assertIn("--tide_cuda_graph off", commands)
+        self.assertIn("--tide_pair_overflow_policy eager_split", commands)
+        self.assertIn("--tide_pair_capacity 0", commands)
+
+    def test_distributed_render_overrides(self):
+        commands, _ = self._dry_run(
+            "--gpus", "0,1", "--tile-schedule", "off",
+            "--cuda-graph", "render_loss_backward",
+            "--pair-overflow-policy", "error", "--pair-capacity", "4096",
+        )
+        self.assertIn("--tide_tile_schedule off", commands)
+        self.assertIn("--tide_cuda_graph render_loss_backward", commands)
+        self.assertIn("--tide_pair_overflow_policy error", commands)
+        self.assertIn("--tide_pair_capacity 4096", commands)
+        for flag, invalid in (("--tile-schedule", "bad"), ("--cuda-graph", "bad"),
+                              ("--pair-overflow-policy", "bad"), ("--pair-capacity", "-1")):
+            with self.subTest(flag=flag), self.assertRaises(subprocess.CalledProcessError):
+                self._dry_run("--gpus", "0,1", flag, invalid)
 
     def test_resume_does_not_emit_prebuilt_manifest(self):
         commands, _ = self._dry_run(

@@ -1,2 +1,4 @@
+include gsplat/cuda/ext.cpp
+recursive-include gsplat/cuda/include *
 recursive-include gsplat/cuda/csrc *
 recursive-include gsplat/cuda_legacy/csrc *

@@ -107,6 +107,34 @@ class MicroPipelineScheduleTest(unittest.TestCase):
         self.assertEqual(len(rows), 2)  # A cache hit must still enter the collective.
         self.assertEqual(rows[0], rows[1])
 
+    def test_mismatched_capacity_and_policy_rejected_before_projection(self):
+        validate = self._batch_contract_validator()
+        for field, value in (("pair_capacity", 64), ("pair_overflow_policy", "error")):
+            with self.subTest(field=field):
+                rows, statuses = [], []
+
+                def collect(row):
+                    rows.append(row)
+                    return [row, [1] + [0] * 7]
+
+                def diagnose(status):
+                    statuses.append(status)
+                    return [status, status]
+
+                for rank in (0, 1):
+                    ctx = SimpleNamespace(rank=rank, all_gather_plan_int64=collect,
+                                          all_gather_object=diagnose)
+                    case = self._batch_contract_inputs(ctx)
+                    if rank == 1:
+                        setattr(case["args"], "tide_" + field, value)
+                    validate(**case)
+                self.assertNotEqual(rows[0][1], rows[1][1])
+                for rank in (0, 1):
+                    ctx = SimpleNamespace(rank=rank, all_gather_plan_int64=lambda _: rows,
+                                          all_gather_object=lambda _: statuses)
+                    with self.assertRaisesRegex(RuntimeError, "ranks disagree"):
+                        validate(**self._batch_contract_inputs(ctx))
+
     def test_batch_contract_int64_buffer_mismatch_falls_back_on_all_ranks(self):
         validate = self._batch_contract_validator()
         inputs = [self._batch_contract_inputs(SimpleNamespace(rank=rank)) for rank in range(2)]

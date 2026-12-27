@@ -19,6 +19,7 @@ import torch.distributed
 from torch import Tensor
 
 from .cuda._wrapper import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels, spherical_harmonics
+from .tile_schedule import tile_pair_counts
 from .distributed import all_gather_int32, all_gather_tensor_list
 from .distributed_trace import MicrobatchTrace
 from ._pipeline_worker import (
@@ -762,6 +763,7 @@ def _render_prepared(state: Dict[str, object]) -> tuple[Tensor, Tensor, Dict[str
     backgrounds = state["backgrounds"]
     tile_width = math.ceil(width / float(tile_size))
     tile_height = math.ceil(height / float(tile_size))
+    meta = state["meta"]
     if gaussian_ids is None:
         from .cuda._wrapper import _isect_tiles_by_row
         tiles_per_gauss, isect_ids, flatten_ids = _isect_tiles_by_row(
@@ -774,7 +776,13 @@ def _render_prepared(state: Dict[str, object]) -> tuple[Tensor, Tensor, Dict[str
         )
     isect_offsets = isect_offset_encode(isect_ids, C, tile_width, tile_height)
     isect_offsets = isect_offsets.reshape(C, tile_height, tile_width)
-    render_colors, render_alphas = rasterize_to_pixels(
+    if (getattr(torch, "_tide_gsplat_detailed_metrics", False)
+            and getattr(torch, "_tide_tile_schedule", "off") == "heavy_first"):
+        meta["_tide_tile_pair_counts"] = tile_pair_counts(
+            isect_offsets, int(flatten_ids.numel())
+        )
+    pixel_fn = state.get("tide_pixel_fn", rasterize_to_pixels)
+    render_colors, render_alphas = pixel_fn(
         means2d,
         conics,
         colors,
@@ -788,7 +796,6 @@ def _render_prepared(state: Dict[str, object]) -> tuple[Tensor, Tensor, Dict[str
         packed=True,
         absgrad=False,
     )
-    meta = state["meta"]
     meta.update(
         {
             "tile_width": tile_width,
@@ -948,7 +955,7 @@ class DistributedRasterizationHandle:
                     features=self.image_leaves["colors"], valid_mask=(result.radii > 0))
         self.phase = "C1_ATTACHED"
 
-    def wait_and_render(self, deadline=None):
+    def wait_and_render(self, deadline=None, *, tide_pixel_fn=None):
         self._check("C1_QUEUED")
         result = self._result(self.c1_future, deadline, "C1")
         self.attach_c1_result(result)
@@ -958,7 +965,12 @@ class DistributedRasterizationHandle:
             self.render_start = _cuda_event() if getattr(self.pipeline, "enable_timing", True) else None
             if self.render_start is not None:
                 self.render_start.record(compute_stream)
-            self.rendered, self.alphas, self.meta = _render_prepared(self.state)
+            if tide_pixel_fn is not None:
+                self.state["tide_pixel_fn"] = tide_pixel_fn
+            try:
+                self.rendered, self.alphas, self.meta = _render_prepared(self.state)
+            finally:
+                self.state.pop("tide_pixel_fn", None)
             self.render_done = _cuda_event() if getattr(self.pipeline, "enable_timing", True) else None
             if self.render_done is not None:
                 self.render_done.record(compute_stream)
@@ -970,7 +982,7 @@ class DistributedRasterizationHandle:
         if self.trace is not None:
             self.trace.watch_backward(loss)
 
-    def intermediate_backward(self, loss, deadline=None, *, rgb_only=False):
+    def intermediate_backward(self, loss, deadline=None, *, rgb_only=False, pixel_gradients=None):
         self._check("RENDERED")
         deadline = self.pipeline._deadline(deadline)
         self.state["intermediate_submit_ns"] = time.perf_counter_ns()
@@ -979,10 +991,22 @@ class DistributedRasterizationHandle:
             self.intermediate_start = _cuda_event() if getattr(self.pipeline, "enable_timing", True) else None
             if self.intermediate_start is not None:
                 self.intermediate_start.record(stream)
+            if pixel_gradients is not None and (self.trace is not None or loss is not None):
+                raise ValueError("precomputed pixel gradients require untraced local backward")
             if self.trace is not None:
                 self.trace.watch_backward(loss)
             leaves = tuple(self.image_leaves[name] for name in FLOAT_ATTRIBUTES)
-            if loss.requires_grad:
+            if pixel_gradients is not None:
+                # Depth only controls the discrete tile sort. Its gradient is
+                # zero in the RGB path, just as in the autograd branch below.
+                gradients = tuple(pixel_gradients.get(name) for name in FLOAT_ATTRIBUTES)
+                for name, leaf, gradient in zip(FLOAT_ATTRIBUTES, leaves, gradients):
+                    if name == "depths" and gradient is None:
+                        continue
+                    if (gradient is None or gradient.shape != leaf.shape
+                            or gradient.dtype != leaf.dtype or gradient.device != leaf.device):
+                        raise ValueError(f"invalid precomputed pixel gradient for {name}")
+            elif loss.requires_grad:
                 gradients = torch.autograd.grad(loss, leaves, allow_unused=True,
                                                 create_graph=False, retain_graph=False)
             else:

@@ -1225,6 +1225,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file, *, resources):
             ),
             tile_contribution_mode=str(args.tide_tile_contribution_mode),
             tile_alpha_threshold=float(args.tide_tile_alpha_threshold),
+            tile_schedule=str(getattr(args, "tide_tile_schedule", "heavy_first")),
         )
     # ------------------------------------------------------------------------
     # 1.1: Setup auxiliary tools and GPU configuration
@@ -2499,6 +2500,14 @@ def training(dataset_args, opt_args, pipe_args, args, log_file, *, resources):
         )
         optimizer_churn_tsv.close()
         optimizer_churn_tsv = None
+
+    if distributed_enabled and getattr(args, "tide_cuda_graph", "off") != "off":
+        graph_stats = {
+            name: value
+            for name, value in getattr(gaussians, "_tide_distributed_last_step", {}).items()
+            if name.startswith("cuda_graph_")
+        }
+        log_file.write(f"[CUDA GRAPH] {json.dumps(graph_stats, sort_keys=True)}\n")
 
     camera_prefetch_stats = camera_batch_prefetcher.get_stats()
     camera_batch_prefetcher.close()

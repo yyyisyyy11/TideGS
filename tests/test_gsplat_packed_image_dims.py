@@ -3,6 +3,7 @@
 import ast
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 
 WRAPPER_PATH = (
@@ -59,6 +60,7 @@ def load_rasterizer(name, source=None):
     function.decorator_list = []
     probe = ApplyProbe(name.endswith("_2dgs"))
     namespace = {
+        "torch": SimpleNamespace(),
         "_RasterizeToPixels": probe,
         "_RasterizeToPixels2DGS": probe,
     }
@@ -99,6 +101,8 @@ class GsplatPackedImageDimsTest(unittest.TestCase):
         rasterizer, probe = load_rasterizer(name)
         output = rasterizer(**values)
         self.assertEqual(len(probe.calls), 1)
+        if not probe.is_2dgs:
+            self.assertIsNone(probe.calls[0][11], "default schedule must omit tile order")
         self.assertIs(
             probe.calls[0][6 if probe.is_2dgs else 4], values["backgrounds"]
         )

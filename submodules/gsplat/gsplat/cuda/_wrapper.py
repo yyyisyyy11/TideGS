@@ -6,6 +6,7 @@ from typing import Any, Callable, Optional, Tuple
 
 import torch
 from torch import Tensor
+from ..tile_schedule import tile_pair_schedule
 from typing_extensions import Literal
 
 
@@ -611,6 +612,10 @@ def rasterize_to_pixels(
     if masks is not None:
         assert masks.shape == isect_offsets.shape, masks.shape
         masks = masks.contiguous()
+    tile_order = None
+    if getattr(torch, "_tide_tile_schedule", "off") == "heavy_first":
+        _, tile_order = tile_pair_schedule(isect_offsets, int(flatten_ids.numel()))
+        tile_order = tile_order.to(dtype=isect_offsets.dtype).contiguous()
 
     # Pad the channels to the nearest supported number if necessary
     if channels > 513 or channels == 0:
@@ -678,6 +683,7 @@ def rasterize_to_pixels(
         tile_size,
         isect_offsets.contiguous(),
         flatten_ids.contiguous(),
+        tile_order,
         absgrad,
     )
 
@@ -1276,23 +1282,44 @@ class _RasterizeToPixels(torch.autograd.Function):
         tile_size: int,
         isect_offsets: Tensor,  # [..., tile_height, tile_width]
         flatten_ids: Tensor,  # [n_isects]
+        tile_order: Tensor,  # [..., tile_height * tile_width], optional
         absgrad: bool,
     ) -> Tuple[Tensor, Tensor]:
-        render_colors, render_alphas, last_ids = _make_lazy_cuda_func(
-            "rasterize_to_pixels_3dgs_fwd"
-        )(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            backgrounds,
-            masks,
-            width,
-            height,
-            tile_size,
-            isect_offsets,
-            flatten_ids,
-        )
+        raster_forward = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_fwd")
+        try:
+            render_colors, render_alphas, last_ids = raster_forward(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                backgrounds,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+                tile_order,
+            )
+        except TypeError:
+            if tile_order is not None:
+                raise RuntimeError(
+                    "heavy_first tile scheduling requires rebuilding the pinned "
+                    "gsplat CUDA extension"
+                )
+            render_colors, render_alphas, last_ids = raster_forward(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                backgrounds,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+            )
 
         ctx.save_for_backward(
             means2d,
@@ -1303,6 +1330,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             masks,
             isect_offsets,
             flatten_ids,
+            tile_order,
             render_alphas,
             last_ids,
         )
@@ -1330,6 +1358,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             masks,
             isect_offsets,
             flatten_ids,
+            tile_order,
             render_alphas,
             last_ids,
         ) = ctx.saved_tensors
@@ -1338,30 +1367,63 @@ class _RasterizeToPixels(torch.autograd.Function):
         tile_size = ctx.tile_size
         absgrad = ctx.absgrad
 
-        (
-            v_means2d_abs,
-            v_means2d,
-            v_conics,
-            v_colors,
-            v_opacities,
-        ) = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_bwd")(
-            means2d,
-            conics,
-            colors,
-            opacities,
-            backgrounds,
-            masks,
-            width,
-            height,
-            tile_size,
-            isect_offsets,
-            flatten_ids,
-            render_alphas,
-            last_ids,
-            v_render_colors.contiguous(),
-            v_render_alphas.contiguous(),
-            absgrad,
-        )
+        raster_backward = _make_lazy_cuda_func("rasterize_to_pixels_3dgs_bwd")
+        try:
+            (
+                v_means2d_abs,
+                v_means2d,
+                v_conics,
+                v_colors,
+                v_opacities,
+            ) = raster_backward(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                backgrounds,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+                tile_order,
+                render_alphas,
+                last_ids,
+                v_render_colors.contiguous(),
+                v_render_alphas.contiguous(),
+                absgrad,
+            )
+        except TypeError:
+            if tile_order is not None:
+                raise RuntimeError(
+                    "heavy_first tile scheduling requires rebuilding the pinned "
+                    "gsplat CUDA extension"
+                )
+            (
+                v_means2d_abs,
+                v_means2d,
+                v_conics,
+                v_colors,
+                v_opacities,
+            ) = raster_backward(
+                means2d,
+                conics,
+                colors,
+                opacities,
+                backgrounds,
+                masks,
+                width,
+                height,
+                tile_size,
+                isect_offsets,
+                flatten_ids,
+                render_alphas,
+                last_ids,
+                v_render_colors.contiguous(),
+                v_render_alphas.contiguous(),
+                absgrad,
+            )
 
         if absgrad:
             means2d.absgrad = v_means2d_abs
@@ -1379,6 +1441,7 @@ class _RasterizeToPixels(torch.autograd.Function):
             v_colors,
             v_opacities,
             v_backgrounds,
+            None,
             None,
             None,
             None,

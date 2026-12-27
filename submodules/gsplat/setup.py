@@ -44,7 +44,13 @@ def get_extensions():
     sources_v2 = glob.glob(osp.join(extensions_dir_v2, "*.cu")) + glob.glob(
         osp.join(extensions_dir_v2, "*.cpp")
     )
-    sources_v2 = [path for path in sources_v2 if "hip" not in path]
+    # Match the JIT backend. The older csrc/ext.cpp lacks the Micro Pipeline
+    # and tile scheduling bindings consumed by the current Python wrapper.
+    sources_v2 = [
+        path for path in sources_v2
+        if "hip" not in path and osp.basename(path) != "ext.cpp"
+    ]
+    sources_v2.append(osp.join("gsplat", "cuda", "ext.cpp"))
 
     undef_macros = []
     define_macros = []
@@ -109,7 +115,11 @@ def get_extensions():
     extension_v2 = CUDAExtension(
         f"gsplat.csrc",
         sources_v2,
-        include_dirs=[extensions_dir_v2, glm_path],  # glm lives in v2.
+        include_dirs=[
+            str(current_dir / "gsplat" / "cuda" / "include"),
+            str(current_dir / extensions_dir_v2),
+            glm_path,
+        ],
         define_macros=define_macros,
         undef_macros=undef_macros,
         extra_compile_args=extra_compile_args,

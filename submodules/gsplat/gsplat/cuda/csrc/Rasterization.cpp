@@ -31,7 +31,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     const uint32_t tile_size,
     // intersections
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
-    const at::Tensor flatten_ids   // [n_isects]
+    const at::Tensor flatten_ids,  // [n_isects]
+    const at::optional<at::Tensor> tile_order // [..., tile_height * tile_width]
 ) {
     DEVICE_GUARD(means2d);
     CHECK_INPUT(means2d);
@@ -40,6 +41,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
     CHECK_INPUT(opacities);
     CHECK_INPUT(tile_offsets);
     CHECK_INPUT(flatten_ids);
+    if (tile_order.has_value()) {
+        CHECK_INPUT(tile_order.value());
+        TORCH_CHECK(tile_order->device() == tile_offsets.device()
+                    && tile_order->scalar_type() == at::kInt
+                    && tile_order->numel() == tile_offsets.numel(),
+                    "tile_order must contain one int32 per tile on the offsets device");
+    }
     if (backgrounds.has_value()) {
         CHECK_INPUT(backgrounds.value());
     }
@@ -77,6 +85,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> rasterize_to_pixels_3dgs_fwd(
             tile_size,                                                         \
             tile_offsets,                                                      \
             flatten_ids,                                                       \
+            tile_order,                                                        \
             renders,                                                           \
             alphas,                                                            \
             last_ids                                                           \
@@ -130,6 +139,7 @@ rasterize_to_pixels_3dgs_bwd(
     // intersections
     const at::Tensor tile_offsets, // [..., tile_height, tile_width]
     const at::Tensor flatten_ids,  // [n_isects]
+    const at::optional<at::Tensor> tile_order, // [..., tile_height * tile_width]
     // forward outputs
     const at::Tensor render_alphas, // [..., image_height, image_width, 1]
     const at::Tensor last_ids,      // [..., image_height, image_width]
@@ -146,6 +156,13 @@ rasterize_to_pixels_3dgs_bwd(
     CHECK_INPUT(opacities);
     CHECK_INPUT(tile_offsets);
     CHECK_INPUT(flatten_ids);
+    if (tile_order.has_value()) {
+        CHECK_INPUT(tile_order.value());
+        TORCH_CHECK(tile_order->device() == tile_offsets.device()
+                    && tile_order->scalar_type() == at::kInt
+                    && tile_order->numel() == tile_offsets.numel(),
+                    "tile_order must contain one int32 per tile on the offsets device");
+    }
     CHECK_INPUT(render_alphas);
     CHECK_INPUT(last_ids);
     CHECK_INPUT(v_render_colors);
@@ -182,6 +199,7 @@ rasterize_to_pixels_3dgs_bwd(
             tile_size,                                                         \
             tile_offsets,                                                      \
             flatten_ids,                                                       \
+            tile_order,                                                        \
             render_alphas,                                                     \
             last_ids,                                                          \
             v_render_colors,                                                   \

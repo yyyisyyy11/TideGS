@@ -91,6 +91,26 @@ def validate_tide_runtime_args(args: Any) -> None:
             "tide_tile_contribution_mode=profile requires "
             "--tide_grad_zero_metrics"
         )
+    tile_schedule = str(getattr(args, "tide_tile_schedule", "heavy_first")).lower()
+    if tile_schedule not in {"off", "heavy_first"}:
+        raise RuntimeError(
+            "tide_tile_schedule must be off or heavy_first"
+        )
+    cuda_graph = str(getattr(args, "tide_cuda_graph", "off")).lower()
+    if cuda_graph not in {"off", "render_loss_backward"}:
+        raise RuntimeError(
+            "tide_cuda_graph must be off or render_loss_backward"
+        )
+    pair_policy = str(
+        getattr(args, "tide_pair_overflow_policy", "eager_split")
+    ).lower()
+    if pair_policy not in {"eager_split", "error"}:
+        raise RuntimeError(
+            "tide_pair_overflow_policy must be eager_split or error"
+        )
+    pair_capacity = int(getattr(args, "tide_pair_capacity", 0) or 0)
+    if pair_capacity < 0:
+        raise RuntimeError("tide_pair_capacity must be >= 0")
 
 
 def paper_debug_logging_enabled(args: Any, is_paper_ssd_mode: bool = True) -> bool:
