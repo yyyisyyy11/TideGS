@@ -82,6 +82,35 @@ TIDE_SMOKE_GRAPH=1 torchrun --standalone --nproc_per_node=2 tools/run_distribute
 
 ## Evaluate and test
 
+Both evaluators read one test image ahead and collect per-view metrics in
+one GPU-to-host transfer per metric batch. The native evaluator also hints
+the next view's missing Gaussian blocks to each worker's CPU cache. These
+options leave checkpoint contents and camera selection unchanged.
+
+| Option | Native evaluator | Single-GPU checkpoint evaluator | Default |
+| --- | --- | --- | --- |
+| Turn off read-ahead | `--disable_prefetch` | `--disable-prefetch` | Read-ahead on |
+| Views per SSIM and LPIPS call | `--metric_batch_size` | `--metric-batch-size` | 1 |
+| Reuse the packed visibility projection for rendering | `--reuse_projection` | `--reuse-projection` | Off |
+
+For a full native evaluation on an evaluation-ready checkpoint, set
+`CHECKPOINT`, `ARGS_JSON` and a fresh `OUTPUT` directory. This example uses
+two GPUs and requires the offline AlexNet weights.
+
+```bash
+python tools/evaluate_pure_ssd_native.py --checkpoint "$CHECKPOINT" \
+  --args_json "$ARGS_JSON" --output_dir "$OUTPUT" --max_test_cameras -1 \
+  --eval_workers 2 --lpips required --metric_batch_size 2 --reuse_projection
+```
+
+Larger metric batches and projection reuse use more GPU memory. The
+checkpoint evaluator limits metric batches to the current render batch.
+Compare the same cameras with the defaults before using the optional paths
+for reporting, since GPU reductions can round differently. Keep metric
+batch size and projection settings unchanged when resuming a native run.
+Compare end-to-end times because projection reuse moves work outside the
+per-camera render timer.
+
 ```bash
 python tools/eval_pure_ssd_checkpoint.py --help
 python tools/export_pure_ssd_checkpoint_to_ply.py --help

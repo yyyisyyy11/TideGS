@@ -50,7 +50,10 @@ def compute_psnr(render, target, max_value: float = 1.0) -> float:
             f"PSNR inputs must have the same shape, got {tuple(render.shape)} and {tuple(target.shape)}"
         )
     mse = torch.mean((render.float() - target.float()) ** 2)
-    mse_value = float(mse.item())
+    return psnr_from_mse(float(mse.item()), max_value)
+
+
+def psnr_from_mse(mse_value: float, max_value: float = 1.0) -> float:
     if mse_value == 0.0:
         return float("inf")
     return float(10.0 * math.log10((float(max_value) ** 2) / mse_value))

@@ -22,13 +22,14 @@ if str(REPO_ROOT) not in sys.path:
 from strategies.tide_engine.checkpoint_validation import (  # noqa: E402
     normalize_resident_policy,
 )
+from tools.eval_pipeline import prefetch_one, score_views  # noqa: E402
 from tools.pure_ssd_quality_utils import (  # noqa: E402
     CheckpointShardBlockReader,
     OwnerRoutedBlockReader,
     checkpoint_tree_fingerprint,
     compute_next_resident_transition,
-    compute_psnr,
     fingerprint_camera_schedule,
+    psnr_from_mse,
     select_initial_resident_blocks,
     select_preview_indices,
     summarize_metric_rows,
@@ -347,10 +348,6 @@ def _prepare_camera(camera, local_uid: int, global_idx: int):
     camera.uid = int(local_uid)
     camera.global_idx = int(global_idx)
     camera.world_view_transform = camera.world_view_transform.cuda(non_blocking=True)
-    camera.full_proj_transform = camera.full_proj_transform.cuda(non_blocking=True)
-    camera.K = camera.create_k_on_gpu()
-    viewmat = camera.world_view_transform.transpose(0, 1)
-    camera.camtoworlds = viewmat.inverse().unsqueeze(0)
     return camera
 
 
@@ -409,6 +406,7 @@ def _render_camera(
     scene,
     background,
     pipe_args,
+    projection=None,
 ):
     import torch
     from strategies.base_engine import pipeline_forward_one_step
@@ -417,12 +415,14 @@ def _render_camera(
         camera.original_image_backup.cuda(non_blocking=True)
     )
     if int(local_filter.numel()) == 0:
-        return _empty_render_like(target, background), target, 0.0
+        return _empty_render_like(target, background), target, None
 
     xyz = gpu_tensors["xyz"].index_select(0, local_filter)
     opacity = gaussians.opacity_activation(gpu_tensors["opacity"].index_select(0, local_filter))
-    scaling = gaussians.scaling_activation(gpu_tensors["scaling"].index_select(0, local_filter))
-    rotation = gaussians.rotation_activation(gpu_tensors["rotation"].index_select(0, local_filter))
+    scaling = rotation = None
+    if projection is None:
+        scaling = gaussians.scaling_activation(gpu_tensors["scaling"].index_select(0, local_filter))
+        rotation = gaussians.rotation_activation(gpu_tensors["rotation"].index_select(0, local_filter))
     shs = torch.cat(
         (
             gpu_tensors["features_dc"].index_select(0, local_filter),
@@ -445,13 +445,11 @@ def _render_camera(
         gaussians,
         background,
         pipe_args,
-        eval=True,
+        eval=True, eval_projection=projection,
     )
     end_event.record()
-    end_event.synchronize()
-    render_ms = float(start_event.elapsed_time(end_event))
     render = render.clamp(0.0, 1.0)
-    return render, target, render_ms
+    return render, target, (start_event, end_event)
 
 
 def _close_evaluation_resources(gaussians, storage_adapter) -> None:
@@ -472,6 +470,9 @@ def _close_evaluation_resources(gaussians, storage_adapter) -> None:
 
 
 def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
+    metric_size = getattr(cli_args, "metric_batch_size", 1)
+    if metric_size < 1:
+        raise ValueError("metric-batch-size must be positive")
     os.environ["CUDA_VISIBLE_DEVICES"] = str(cli_args.gpu)
 
     import torch
@@ -670,7 +671,20 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
         resident_blocks: List[int] = []
         recency_scores: Dict[int, float] = {}
 
-        with torch.inference_mode():
+        def load_camera(item):
+            local_uid, camera_id = item
+            return load_evaluation_camera(
+                training_args, local_uid, test_camera_infos[camera_id],
+                image_height, image_width, use_raw_cache=False,
+            )
+
+        def lpips_batch(images, targets):
+            return lpips_model(images, targets, normalize=True)
+
+        reuse = getattr(cli_args, "reuse_projection", False)
+        prefetch = not getattr(cli_args, "disable_prefetch", False)
+        items = (item for batch in batches for item in enumerate(batch))
+        with torch.inference_mode(), prefetch_one(items, load_camera, enabled=prefetch) as stream:
             for batch_index, camera_ids in enumerate(batches):
                 camera_blocks = _collect_camera_blocks(storage_adapter, camera_ids)
                 batch_visible_blocks = _union_blocks(camera_blocks)
@@ -698,14 +712,7 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
                 )
                 cameras = []
                 for local_uid, camera_id in enumerate(camera_ids):
-                    camera_load = load_evaluation_camera(
-                        training_args,
-                        local_uid,
-                        test_camera_infos[camera_id],
-                        image_height,
-                        image_width,
-                        use_raw_cache=False,
-                    )
+                    camera_load = next(stream)
                     if camera_load.source == "raw":
                         raw_cache_hits += 1
                     else:
@@ -723,13 +730,17 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
                         _prepare_camera(camera_load.camera, local_uid, camera_id)
                     )
 
-                filters_local, _, _ = calculate_filters(
-                    cameras,
-                    gpu_tensors["xyz"],
-                    gaussians.opacity_activation(gpu_tensors["opacity"]),
+                filter_inputs = (
+                    cameras, gpu_tensors["xyz"], None,  # visibility does not depend on opacity
                     gaussians.scaling_activation(gpu_tensors["scaling"]),
                     gaussians.rotation_activation(gpu_tensors["rotation"]),
                 )
+                if reuse:
+                    visible = calculate_filters(*filter_inputs, return_projection=True)
+                else:
+                    filters_local, _, _ = calculate_filters(*filter_inputs)
+                    visible = [(ids, None) for ids in filters_local]
+                del filter_inputs
 
                 resident_set = set(resident_blocks)
                 batch_visible_set = set(batch_visible_blocks)
@@ -739,23 +750,21 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
                     else 1.0
                 )
 
-                for local_uid, (camera_id, camera, local_filter) in enumerate(
-                    zip(camera_ids, cameras, filters_local)
-                ):
-                    render, target, render_ms = _render_camera(
-                        camera=camera,
-                        local_filter=local_filter,
-                        gpu_tensors=gpu_tensors,
-                        gaussians=gaussians,
-                        scene=scene,
-                        background=background,
-                        pipe_args=training_args,
-                    )
-                    psnr_value = compute_psnr(render, target)
-                    ssim_value = float(ssim(render.unsqueeze(0), target.unsqueeze(0)).item())
-                    lpips_value = float(
-                        lpips_model(render.unsqueeze(0), target.unsqueeze(0), normalize=True).item()
-                    )
+                def render_views():
+                    for camera_id, camera, (local_filter, projection) in zip(camera_ids, cameras, visible, strict=True):
+                        render, target, events = _render_camera(
+                            camera=camera, local_filter=local_filter, gpu_tensors=gpu_tensors,
+                            gaussians=gaussians, scene=scene, background=background,
+                            pipe_args=training_args, projection=projection,
+                        )
+                        camera.original_image_backup = None
+                        yield (camera_id, local_filter.numel(), events), render, target
+
+                scored = score_views(render_views(), metric_size, ssim, lpips_batch)
+                for (camera_id, count, events), render, target, mse, ssim_value, lpips_value in scored:
+                    # Reading the metrics has already synchronized the render stream.
+                    render_ms = events[0].elapsed_time(events[1]) if events else 0.0
+                    psnr_value = psnr_from_mse(mse)
                     metrics = [psnr_value, ssim_value, lpips_value, render_ms]
                     if not all(math.isfinite(value) for value in metrics):
                         raise RuntimeError(
@@ -773,7 +782,7 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
                         "batch_visible_blocks": len(batch_visible_blocks),
                         "resident_blocks": len(resident_blocks),
                         "resident_coverage": float(batch_coverage),
-                        "rendered_gaussians": int(local_filter.numel()),
+                        "rendered_gaussians": int(count),
                         "psnr": psnr_value,
                         "ssim": ssim_value,
                         "lpips_alex": lpips_value,
@@ -792,8 +801,8 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
                                 "preview_file": f"previews/{preview_name}",
                             }
                         )
-                    camera.original_image_backup = None
 
+                del visible
                 if not uncapped_eval and batch_index + 1 < len(batches):
                     next_camera_ids = batches[batch_index + 1]
                     next_camera_blocks = _collect_camera_blocks(storage_adapter, next_camera_ids)
@@ -876,6 +885,9 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
             "source_image_fallbacks": int(source_image_fallbacks),
             "batch_size": int(cli_args.eval_batch_size),
             "eval_batch_size": int(cli_args.eval_batch_size),
+            "metric_batch_size": metric_size,
+            "reuse_projection": reuse,
+            "prefetch": prefetch,
             "training_batch_size": training_batch_size,
             "schedule_sha256": schedule_sha256,
             "schedule_cache_dir": str(training_args.pure_ssd_schedule_cache_dir),
@@ -943,6 +955,9 @@ def evaluate_checkpoint(cli_args: argparse.Namespace) -> Dict[str, object]:
 def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate a Pure SSD checkpoint without mutation.")
     parser.add_argument("--run-dir", required=True, help="Training run directory containing args.json.")
+    parser.add_argument("--metric-batch-size", type=int, default=1, help="views per metric call within each render batch")
+    parser.add_argument("--reuse-projection", action="store_true", help="reuse packed visibility projections for rendering")
+    parser.add_argument("--disable-prefetch", action="store_true", help="disable one-view source image lookahead")
     parser.add_argument("--iteration", type=int, default=500000, help="Checkpoint iteration.")
     parser.add_argument("--output-dir", required=True, help="Directory for metrics and previews.")
     parser.add_argument("--gpu", type=int, default=0, help="Physical GPU id exposed to the evaluator.")

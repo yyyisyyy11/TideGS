@@ -36,6 +36,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from tools import eval_protocol as proto
+from tools.eval_pipeline import prefetch_one, score_views
 from tools.eval_execution import (BatchedResultWriter, camera_windows, launch_workers,
                                   read_camera_rows, validate_diagnostic_indices)
 
@@ -106,10 +107,7 @@ def _git_head() -> str:
 
 
 def _move_camera(camera):
-    camera.world_view_transform = camera.world_view_transform.cuda()
-    camera.full_proj_transform = camera.full_proj_transform.cuda()
-    camera.K = camera.create_k_on_gpu()
-    camera.camtoworlds = torch.inverse(camera.world_view_transform.transpose(0, 1)).unsqueeze(0)
+    camera.world_view_transform = camera.world_view_transform.cuda(non_blocking=True)
     camera.original_image = camera.original_image_backup.cuda(non_blocking=True)
 
 
@@ -126,7 +124,7 @@ def _active_slot_rows(manager):
     return (starts[:, None] + lanes)[lanes[None, :] < lengths[:, None]]
 
 
-def _render_one(camera, model, scene, background):
+def _render_one(camera, model, scene, background, *, reuse_projection=False):
     manager = model.gpu_working_set_manager
     active_rows = _active_slot_rows(manager)
     if active_rows is None:
@@ -139,14 +137,22 @@ def _render_one(camera, model, scene, background):
         opacity = model.opacity_activation(manager.gpu_opacity.index_select(0, active_rows))
         scaling = model.scaling_activation(manager.gpu_scaling.index_select(0, active_rows))
         rotation = model.rotation_activation(manager.gpu_rotation.index_select(0, active_rows))
-    filters, _, _ = calculate_filters([camera], xyz, opacity, scaling, rotation)
-    filt = filters[0]
+    projection = None
+    if reuse_projection:
+        (filt, projection), = calculate_filters(
+            [camera], xyz, opacity, scaling, rotation, return_projection=True)
+    else:
+        filters, _, _ = calculate_filters([camera], xyz, opacity, scaling, rotation)
+        filt = filters[0]
     if filt.numel() == 0:
         return torch.zeros_like(camera.original_image, dtype=torch.float32)
     xyz = xyz.index_select(0, filt)
     opacity = opacity.index_select(0, filt)
-    scaling = scaling.index_select(0, filt)
-    rotation = rotation.index_select(0, filt)
+    if projection is None:
+        scaling = scaling.index_select(0, filt)
+        rotation = rotation.index_select(0, filt)
+    else:
+        scaling = rotation = None
     if active_rows is None:
         features = model.get_features.index_select(0, filt)
     else:
@@ -164,7 +170,7 @@ def _render_one(camera, model, scene, background):
         gaussians=model,
         background=background,
         pipe_args=None,
-        eval=True,
+        eval=True, eval_projection=projection,
     )
     return rendered.float().clamp(0.0, 1.0)
 
@@ -229,7 +235,7 @@ def _probe_lpips():
 
         def metric(render, gt):
             # lpips expects [-1, 1]
-            return float(net(render[None] * 2 - 1, gt[None] * 2 - 1).item())
+            return net(render * 2 - 1, gt * 2 - 1)
 
         return metric, "lpips alex (offline weights)"
     except Exception as exc:  # pragma: no cover - environment dependent
@@ -330,6 +336,17 @@ def _evaluation_paths(ns):
     return checkpoint, out, cache
 
 
+def _render_options(ns):
+    return {"reuse_projection": getattr(ns, "reuse_projection", False),
+            "metric_batch_size": getattr(ns, "metric_batch_size", 1)}
+
+
+def _check_resume_options(previous, ns):
+    for key, value in _render_options(ns).items():
+        if previous.get(key, 1 if key == "metric_batch_size" else False) != value:
+            raise ValueError(f"cannot resume evaluation with a changed {key}")
+
+
 def _run_distributed(ns):
     """Each worker owns a contiguous window of the canonical camera list."""
     checkpoint, out, _ = _evaluation_paths(ns)
@@ -353,7 +370,7 @@ def _run_distributed(ns):
         "arguments_sha256": hashlib.sha256(arguments_path.read_bytes()).hexdigest(),
         "camera_protocol_hash": camera_hash, "worker_count": len(windows),
         "lpips": ns.lpips,
-        "windows": windows, "diagnostic_indices": diagnostic_indices,
+        "windows": windows, "diagnostic_indices": diagnostic_indices, **_render_options(ns),
     }
     plan_path = out / "evaluation_workers.json"
     if ns.resume and not plan_path.exists() and (out / proto.PER_CAMERA_FILE).exists():
@@ -362,6 +379,7 @@ def _run_distributed(ns):
         previous = json.loads(plan_path.read_text())
         if not ns.resume:
             raise RuntimeError(f"evaluation workers already exist in {out}; use --resume")
+        _check_resume_options(previous, ns)
         for field in ("checkpoint", "checkpoint_manifest_sha256", "arguments_sha256",
                       "camera_protocol_hash", "worker_count", "lpips"):
             if previous.get(field) != plan[field]:
@@ -401,10 +419,13 @@ def _run_distributed(ns):
                    "--camera_sample_start", str(ns.camera_sample_start),
                    "--diagnostic_images", ns.diagnostic_images, "--lpips", ns.lpips,
                    "--flush_every", str(ns.flush_every), "--progress_every", str(ns.progress_every),
+                   "--metric_batch_size", str(plan["metric_batch_size"]),
                    "--worker_rank", str(rank), "--worker_plan", str(plan_path)]
         if cache_root:
             command += ["--ssd_cache_dir", str(cache_root / f"rank_{rank:04d}")]
         for enabled, flag in ((ns.resume, "--resume"), (ns.keep_cache, "--keep_cache"),
+                              (plan["reuse_projection"], "--reuse_projection"),
+                              (getattr(ns, "disable_prefetch", False), "--disable_prefetch"),
                               (ns.disable_retention, "--disable_retention")):
             if enabled:
                 command.append(flag)
@@ -480,7 +501,8 @@ def _run_distributed(ns):
                              camera_hash=camera_hash, lpips_info=lpips_statuses[0], timing=timing,
                              sample_mode=ns.camera_sample_mode)
         summary.update(evaluation_workers=len(windows), retention=not ns.disable_retention,
-                       flush_every=ns.flush_every, working_set=working_set_stats,
+                       flush_every=ns.flush_every, working_set=working_set_stats, **_render_options(ns),
+                       prefetch=not getattr(ns, "disable_prefetch", False),
                        working_set_scope="current worker invocations, including diagnostic rerenders",
                        evaluation_runtime_scope="parent launch through merged outputs")
         _write_json_atomic(out / proto.SUMMARY_FILE, summary)
@@ -515,6 +537,9 @@ def main():
     ap.add_argument("--progress_every", type=int, default=20, help="plain-text progress line interval")
     ap.add_argument("--eval_workers", type=int, default=1, help="one process per visible GPU, partitioned by camera")
     ap.add_argument("--flush_every", type=int, default=32, help="commit CSV rows and status after this many new views")
+    ap.add_argument("--metric_batch_size", type=int, default=1, help="views per SSIM/LPIPS call per GPU")
+    ap.add_argument("--reuse_projection", action="store_true", help="reuse packed visibility projections for rendering")
+    ap.add_argument("--disable_prefetch", action="store_true", help="disable one-view image and block lookahead")
     ap.add_argument("--disable_retention", action="store_true", help="reload all visible blocks for each camera")
     ap.add_argument("--diagnostic_images", choices=("all", "render"), default="all",
                     help="save render only, or render/GT/comparison for each diagnostic view")
@@ -522,8 +547,8 @@ def main():
     ap.add_argument("--worker_rank", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--worker_plan", help=argparse.SUPPRESS)
     ns = ap.parse_args()
-    if ns.eval_workers < 1 or ns.flush_every < 1:
-        ap.error("eval_workers and flush_every must be positive")
+    if min(ns.eval_workers, ns.flush_every, ns.metric_batch_size) < 1:
+        ap.error("eval_workers, flush_every and metric_batch_size must be positive")
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required")
     if ns.worker_rank is not None:
@@ -695,7 +720,7 @@ def _run_single_evaluation(ns, cp, out, cache_dir, real_stderr, resources, lifec
         "cameras": cameras,
         "checkpoint_manifest_sha256": hashlib.sha256((cp / proto.CHECKPOINT_MANIFEST).read_bytes()).hexdigest(),
         "arguments_sha256": hashlib.sha256(Path(ns.args_json).read_bytes()).hexdigest(),
-        "checkpoint": str(cp), "lpips": ns.lpips,
+        "checkpoint": str(cp), "lpips": ns.lpips, **_render_options(ns),
     }
     if worker_plan:
         selected_payload.update(global_camera_protocol_hash=global_camera_hash,
@@ -705,6 +730,7 @@ def _run_single_evaluation(ns, cp, out, cache_dir, real_stderr, resources, lifec
     existing_sel = out / proto.SELECTED_CAMERAS_FILE
     if ns.resume and existing_sel.is_file():
         prev = json.loads(existing_sel.read_text())
+        _check_resume_options(prev, ns)
         if prev.get("camera_protocol_hash") != camera_hash:
             raise RuntimeError("cannot resume: existing selected_cameras.json uses a different camera protocol")
         for field in ("checkpoint", "checkpoint_manifest_sha256", "arguments_sha256", "lpips"):
@@ -797,32 +823,48 @@ def _run_single_evaluation(ns, cp, out, cache_dir, real_stderr, resources, lifec
     t_loop = time.time()
     n_new = 0
     working_set_stats = {"views_rendered": 0, "retained_blocks": 0, "cold_blocks": 0, "h2d_bytes": 0}
+
+    prefetch = not getattr(ns, "disable_prefetch", False)
+
+    def render_views(camera_stream):
+        next_blocks = None
+        for position, (i, camera) in enumerate(zip(order, camera_stream)):
+            _move_camera(camera)
+            block_ids = next_blocks if next_blocks is not None else storage.get_visible_blocks(local_indices[i])
+            _, load_stats = model.gpu_working_set_manager.load_visible_blocks_with_retention(
+                block_ids, block_reader=model._block_reader,
+                enable_retention=not ns.disable_retention, allow_gpu_hotspots=not ns.disable_retention,
+            )
+            if load_stats.get("ready_event") is not None:
+                torch.cuda.current_stream().wait_event(load_stats["ready_event"])
+            if "h2d_bytes" not in load_stats:
+                # The older cold-load path does not expose byte counts.
+                load_stats["h2d_bytes"] = int(model.gpu_working_set_manager.gpu_xyz.shape[0]) * 59 * 4
+            working_set_stats["views_rendered"] += 1
+            for field, source in (("retained_blocks", "data_reused_count"),
+                                  ("cold_blocks", "cold_count"), ("h2d_bytes", "h2d_bytes")):
+                working_set_stats[field] += int(load_stats.get(source, 0))
+            if prefetch and position + 1 < len(order):
+                # Only hint the CPU cache. GPU slot replacement must remain
+                # ordered with respect to the current view's render.
+                next_blocks = storage.get_visible_blocks(local_indices[order[position + 1]])
+                resident = set(block_ids) if not ns.disable_retention else set()
+                missing = [block for block in next_blocks if block not in resident]
+                if missing:
+                    model._block_reader.hint_future(missing)
+            rendered = _render_one(camera, model, scene, background,
+                                   reuse_projection=selected_payload["reuse_projection"])
+            gt = _gt_unit_range(camera)
+            camera.original_image = None
+            yield (i, len(block_ids)), rendered, gt
+
     try:
-        with torch.no_grad():
-            for i in order:
-                local_index = local_indices[i]
-                camera = dataset[local_index]
-                _move_camera(camera)
-                block_ids = storage.get_visible_blocks(local_index)
-                _, load_stats = model.gpu_working_set_manager.load_visible_blocks_with_retention(
-                    block_ids, block_reader=model._block_reader,
-                    enable_retention=not ns.disable_retention, allow_gpu_hotspots=not ns.disable_retention,
-                )
-                if load_stats.get("ready_event") is not None:
-                    torch.cuda.current_stream().wait_event(load_stats["ready_event"])
-                if "h2d_bytes" not in load_stats:
-                    # The older cold-load path does not expose byte counts.
-                    load_stats["h2d_bytes"] = int(model.gpu_working_set_manager.gpu_xyz.shape[0]) * 59 * 4
-                working_set_stats["views_rendered"] += 1
-                for field, source in (("retained_blocks", "data_reused_count"),
-                                      ("cold_blocks", "cold_count"), ("h2d_bytes", "h2d_bytes")):
-                    working_set_stats[field] += int(load_stats.get(source, 0))
-                rendered = _render_one(camera, model, scene, background)
-                gt = _gt_unit_range(camera)
-                mse = float(torch.mean((rendered - gt) ** 2).item())
+        indices = (local_indices[i] for i in order)
+        with torch.no_grad(), prefetch_one(indices, dataset.__getitem__, enabled=prefetch) as stream:
+            scored = score_views(render_views(stream), selected_payload["metric_batch_size"],
+                                 gaussian_window_ssim, lpips_fn)
+            for (i, visible_count), rendered, gt, mse, ssim_val, lp_val in scored:
                 psnr = float("inf") if mse == 0 else -10.0 * math.log10(mse)
-                ssim_val = float(gaussian_window_ssim(rendered.unsqueeze(0), gt.unsqueeze(0)).item())
-                lp_val = lpips_fn(rendered, gt) if lpips_fn is not None else None
                 cam = cameras_by_index[i]
                 if i in diag_set:
                     stem = _diagnostic_stem(diag_positions[i], cam)
@@ -836,7 +878,7 @@ def _run_single_evaluation(ns, cp, out, cache_dir, real_stderr, resources, lifec
                            "image_id": cam["image_id"], "image_name": cam["image_name"],
                            "mse": f"{mse:.8g}", "psnr": f"{psnr:.6f}", "ssim": f"{ssim_val:.6f}",
                            "lpips": "" if lp_val is None else f"{lp_val:.6f}",
-                           "visible_blocks": len(block_ids)}
+                           "visible_blocks": visible_count}
                     committed = writer.add(row)
                     rows_by_index[i] = row
                     run_psnr.append(psnr); run_ssim.append(ssim_val)
@@ -846,7 +888,6 @@ def _run_single_evaluation(ns, cp, out, cache_dir, real_stderr, resources, lifec
                     if committed:
                         status["completed_views"] = writer.committed
                         _write_json_atomic(status_path, status)
-                camera.original_image = None
                 bar.update(0 if i in done_rows else 1)
                 post = {"PSNR": f"{np.mean(run_psnr):.2f}", "SSIM": f"{np.mean(run_ssim):.3f}"}
                 if run_lp:
@@ -872,7 +913,8 @@ def _run_single_evaluation(ns, cp, out, cache_dir, real_stderr, resources, lifec
     summary = _summarize(rows, checkpoint=cp, manifest=manifest, cameras=cameras, camera_hash=camera_hash,
                          lpips_info=lpips_info, timing=timing, sample_mode=ns.camera_sample_mode)
     summary.update(evaluation_workers=1, retention=not ns.disable_retention,
-                   flush_every=ns.flush_every, working_set=working_set_stats,
+                   flush_every=ns.flush_every, working_set=working_set_stats, **_render_options(ns),
+                   prefetch=prefetch,
                    working_set_scope="current invocation, including diagnostic rerenders")
     _write_json_atomic(out / proto.SUMMARY_FILE, summary)
     diag_payload = _diagnostic_payload(ckpt_iter, camera_hash, cameras, diag_indices, rows_by_index, ns)

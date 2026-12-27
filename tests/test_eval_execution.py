@@ -202,6 +202,25 @@ class ParallelEvaluationTest(unittest.TestCase):
             evaluator._run_distributed(ns)
             return launch
 
+    def test_worker_flags_and_resume_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ns, manifest, cameras = _fixture(Path(directory))
+            ns.reuse_projection = ns.disable_prefetch = True
+            ns.metric_batch_size = 2
+            launch = self._run(ns, manifest, cameras)
+            for command in launch.call_args.args[0]:
+                self.assertIn("--reuse_projection", command)
+                self.assertIn("--disable_prefetch", command)
+                self.assertEqual(command[command.index("--metric_batch_size") + 1], "2")
+            ns.resume = True
+            ns.metric_batch_size = 1
+            with self.assertRaisesRegex(ValueError, "metric_batch_size"):
+                self._run(ns, manifest, cameras)
+            ns.metric_batch_size = 2
+            ns.reuse_projection = False
+            with self.assertRaisesRegex(ValueError, "reuse_projection"):
+                self._run(ns, manifest, cameras)
+
     def test_merge_uses_all_camera_rows_and_preserves_global_order(self):
         with tempfile.TemporaryDirectory() as directory:
             ns, manifest, cameras = _fixture(Path(directory))
@@ -369,7 +388,8 @@ class SingleEvaluationTest(unittest.TestCase):
             render = stack.enter_context(mock.patch.object(evaluator, "_render_one", return_value=torch.full((3, 2, 2), .25)))
             stack.enter_context(mock.patch.dict(sys.modules, {"tqdm": SimpleNamespace(tqdm=mock.Mock())}))
             stack.enter_context(mock.patch("builtins.print"))
-            yield SimpleNamespace(manager=manager, storage=storage, stream=stream, render=render)
+            yield SimpleNamespace(manager=manager, storage=storage, stream=stream, render=render,
+                                  reader=evaluator.TieredCacheBlockReader.return_value)
 
     def test_full_protocol_batches_status_and_waits_for_load_stream(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -417,6 +437,28 @@ class SingleEvaluationTest(unittest.TestCase):
                 evaluator._run_single(ns)
             self.assertEqual(runtime.render.call_count, 4)
             self.assertEqual(len(execution.read_camera_rows(output / proto.PER_CAMERA_FILE, cameras, complete=True)), 5)
+
+    def test_prefetch_only_new_blocks_and_keep_rows_in_camera_order(self):
+        from utils.loss_utils import ssim
+
+        for disabled in (False, True):
+            with self.subTest(disabled=disabled), tempfile.TemporaryDirectory() as directory:
+                ns, manifest, cameras = _fixture(Path(directory), total=5, workers=1)
+                ns.disable_prefetch = disabled
+                ns.metric_batch_size = 2
+                blocks = [[1, 2], [2, 3], [3], [], [1, 3]]
+                with self._runtime(ns, manifest, cameras) as runtime:
+                    runtime.storage.get_visible_blocks.side_effect = lambda index: blocks[index]
+                    runtime.render.side_effect = [torch.full((3, 2, 2), i / 10) for i in range(5)]
+                    with mock.patch.object(evaluator, "gaussian_window_ssim", wraps=ssim) as metric:
+                        evaluator._run_single(ns)
+                    self.assertEqual(metric.call_count, 3)
+                    self.assertEqual(runtime.reader.hint_future.call_args_list,
+                                     [] if disabled else [mock.call([3]), mock.call([1, 3])])
+                rows = execution.read_camera_rows(Path(ns.output_dir) / proto.PER_CAMERA_FILE, cameras, complete=True)
+                for i, row in rows.items():
+                    self.assertEqual(int(row["visible_blocks"]), len(blocks[i]))
+                    self.assertAlmostEqual(float(row["mse"]), (i / 10 - 64 / 255) ** 2, places=6)
 
     def test_disable_retention_uses_cold_path_and_accounts_for_transfer_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -588,8 +630,7 @@ class UncappedCheckpointEvaluationTest(unittest.TestCase):
                 "load_evaluation_camera": mock.Mock(side_effect=lambda *a, **kw: SimpleNamespace(
                     camera=SimpleNamespace(), source="source", fallback_reason="raw_disabled")),
                 "_prepare_camera": mock.Mock(side_effect=lambda camera, *a: camera),
-                "_render_camera": mock.Mock(return_value=(image, image, 1.0)),
-                "compute_psnr": mock.Mock(return_value=30.0),
+                "_render_camera": mock.Mock(return_value=(image, image + 0.1, None)),
             }.items():
                 stack.enter_context(mock.patch.object(quality, name, value))
             stack.enter_context(mock.patch.object(torch.cuda, "is_available", return_value=True))

@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
+from functools import lru_cache
 
 
 def l1_loss(network_output, gt):
@@ -42,13 +43,20 @@ def create_window(window_size, channel):
     return window
 
 
+@lru_cache(maxsize=4)
+def _eval_window(window_size, channels, device, dtype):
+    return create_window(window_size, channels).to(device=device, dtype=dtype)
+
+
 def ssim(img1, img2, window_size=11, size_average=True):
     channel = img1.size(-3)
-    window = create_window(window_size, channel)
-
-    if img1.is_cuda:
-        window = window.cuda(img1.get_device())
-    window = window.type_as(img1)
+    if not torch.is_grad_enabled():
+        window = _eval_window(window_size, channel, img1.device, img1.dtype)
+    else:
+        window = create_window(window_size, channel)
+        if img1.is_cuda:
+            window = window.cuda(img1.get_device())
+        window = window.type_as(img1)
 
     return _ssim(img1, img2, window, window_size, channel, size_average)
 

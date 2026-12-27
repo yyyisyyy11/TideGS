@@ -1,7 +1,6 @@
 import os
 import torch
 import math
-import plotly.graph_objects as go
 import numpy as np
 import utils.general_utils as utils
 from utils.loss_utils import l1_loss
@@ -53,6 +52,7 @@ def debug_visualize_scene(xyz_gpu, batched_cameras, output_file="debug_scene.htm
     cam_centers = np.array(cam_centers)
     cam_directions = np.array(cam_directions)
 
+    import plotly.graph_objects as go
     fig = go.Figure()
 
     fig.add_trace(go.Scatter3d(
@@ -211,13 +211,18 @@ def _maybe_log_projection_contract_debug(
         print(f'    row-major W2C t={viewmat_row_major[:3, 3]}, forward_col={viewmat_row_major[:3, 2]}')
 
 
-def calculate_filters(batched_cameras, xyz_gpu, opacity_gpu, scaling_gpu, rotation_gpu):
+def calculate_filters(batched_cameras, xyz_gpu, opacity_gpu, scaling_gpu, rotation_gpu, *,
+                      return_projection=False):
     """
     For the cameras in a batch, compute which Gaussians each camera can see in one pass.
     The resulting filter information determines:
     1. Which data must be loaded from CPU to GPU.
     2. Which data should be retained.
     3. Which gradients should be propagated back.
+
+    Evaluation can request a list of (Gaussian IDs, projected attributes)
+    per camera instead of the training filter tuple. Each attribute then has
+    a singleton camera dimension ready for the existing tile rasterizer.
     """
     from gsplat import fully_fused_projection
 
@@ -228,6 +233,13 @@ def calculate_filters(batched_cameras, xyz_gpu, opacity_gpu, scaling_gpu, rotati
     num_cameras = len(batched_cameras)
 
     with torch.no_grad():
+        if return_projection:
+            # The dense renderer reconstructs K using the global image size.
+            # Reuse is valid only when the camera used those same dimensions.
+            if any((c.image_width, c.image_height) != (utils.get_img_width(), utils.get_img_height())
+                   for c in batched_cameras):
+                raise ValueError("projection reuse requires matching camera and render dimensions")
+            view_projections = []
         batched_Ks = torch.stack([camera.create_k_on_gpu() for camera in batched_cameras])
         batched_viewmats = torch.stack([camera.world_view_transform for camera in batched_cameras])
 
@@ -337,12 +349,23 @@ def calculate_filters(batched_cameras, xyz_gpu, opacity_gpu, scaling_gpu, rotati
                 batch_ids_chunk,
                 camera_ids_chunk,
                 gaussian_ids_chunk,
-                _,
-                _,
+                radii_chunk,
+                means_chunk,
                 depths_chunk,
-                _,
+                conics_chunk,
                 _,
             ) = _unpack_fully_fused_projection_results(proj_results)
+
+            if return_projection:
+                # Packed gsplat emits contiguous camera runs. Include empty views
+                # and restart the local camera numbering for each chunk.
+                count = chunk_end - chunk_start
+                lengths = ([gaussian_ids_chunk.numel()] if count == 1 else
+                           torch.bincount(camera_ids_chunk, minlength=count).tolist())
+                fields = (gaussian_ids_chunk, radii_chunk, means_chunk, depths_chunk, conics_chunk)
+                for ids, *projection in zip(*(field.split(lengths) for field in fields)):
+                    view_projections.append((ids, tuple(value.unsqueeze(0) for value in projection)))
+                continue
 
             if returns_batch_ids is None:
                 returns_batch_ids = batch_ids_chunk is not None
@@ -355,6 +378,9 @@ def calculate_filters(batched_cameras, xyz_gpu, opacity_gpu, scaling_gpu, rotati
             packed_depths.append(depths_chunk)
             if returns_batch_ids:
                 packed_batch_ids.append(batch_ids_chunk + chunk_start)
+
+        if return_projection:
+            return view_projections
 
         if packed_camera_ids:
             camera_ids = torch.cat(packed_camera_ids, dim=0)
@@ -496,6 +522,8 @@ def pipeline_forward_one_step(
     background,
     pipe_args,
     eval=False,
+    *,
+    eval_projection=None,
 ):
     from gsplat import (
         fully_fused_projection,
@@ -508,42 +536,45 @@ def pipeline_forward_one_step(
     MICRO_BATCH_SIZE = 1  # NOTE: microbatch here only contains one camera.
     image_width = int(utils.get_img_width())
     image_height = int(utils.get_img_height())
-    tanfovx = math.tan(camera.FoVx * 0.5)
-    tanfovy = math.tan(camera.FoVy * 0.5)
-    focal_length_x = image_width / (2 * tanfovx)
-    focal_length_y = image_height / (2 * tanfovy)
-    K = torch.tensor(
-        [
-            [focal_length_x, 0, image_width / 2.0],
-            [0, focal_length_y, image_height / 2.0],
-            [0, 0, 1],
-        ],
-        device="cuda",
-    )
-    assert K.shape == (3, 3)
-
-    viewmat = camera.world_view_transform.transpose(0, 1)  # why transpose
+    viewmat = camera.world_view_transform.transpose(0, 1)
     n_selected = filtered_xyz_gpu.shape[0]
-
-    batched_radiis, batched_means2D, batched_depths, batched_conics, _ = (
-        fully_fused_projection(
-            means=filtered_xyz_gpu,  # (N, 3)
-            covars=None,
-            quats=filtered_rotation_gpu,
-            scales=filtered_scaling_gpu,
-            viewmats=viewmat.unsqueeze(0),
-            Ks=K.unsqueeze(0),
-            width=image_width,
-            height=image_height,
-            packed=False,
+    if eval_projection is not None:
+        if not eval:
+            raise ValueError("precomputed projection is evaluation-only")
+        batched_radiis, batched_means2D, batched_depths, batched_conics = eval_projection
+    else:
+        tanfovx = math.tan(camera.FoVx * 0.5)
+        tanfovy = math.tan(camera.FoVy * 0.5)
+        focal_length_x = image_width / (2 * tanfovx)
+        focal_length_y = image_height / (2 * tanfovy)
+        K = torch.tensor(
+            [
+                [focal_length_x, 0, image_width / 2.0],
+                [0, focal_length_y, image_height / 2.0],
+                [0, 0, 1],
+            ],
+            device="cuda",
         )
-    )  # (1, N), (1, N, 2), (1, N), (1, N, 3), (1, N)
+        assert K.shape == (3, 3)
+
+        batched_radiis, batched_means2D, batched_depths, batched_conics, _ = (
+            fully_fused_projection(
+                means=filtered_xyz_gpu,  # (N, 3)
+                covars=None,
+                quats=filtered_rotation_gpu,
+                scales=filtered_scaling_gpu,
+                viewmats=viewmat.unsqueeze(0),
+                Ks=K.unsqueeze(0),
+                width=image_width,
+                height=image_height,
+                packed=False,
+            )
+        )  # (1, N), (1, N, 2), (1, N), (1, N, 3), (1, N)
 
     if not eval:
         batched_means2D.retain_grad()  # this is only for training.
 
     sh_degree = gaussians.active_sh_degree
-    # camtoworlds = torch.inverse(viewmat.unsqueeze(0)) # (4, 4)
     camtoworlds = torch.inverse(viewmat.unsqueeze(0))
     dirs = filtered_xyz_gpu[None, :, :] - camtoworlds[:, None, :3, 3]
     filtered_shs = filtered_shs.reshape(1, n_selected, 16, 3)
